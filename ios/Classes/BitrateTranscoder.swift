@@ -16,6 +16,7 @@ final class BitrateTranscoder {
     private static let pcmBitDepth = 16
     private static let progressScale = 100.0
     private static let progressInterval: CFTimeInterval = 0.1
+    private static let watchdogInterval: DispatchTimeInterval = .milliseconds(250)
 
     private let asset: AVAsset
     private let videoTrack: AVAssetTrack
@@ -211,12 +212,22 @@ final class BitrateTranscoder {
         group.enter()
         let queue = DispatchQueue(label: "video_compress.bitrate.\(label)")
         var finished = false
+        // readiness 콜백이 다시 오지 않아도(입력 미준비 중 writer 실패·취소) 같은
+        // 큐에서 주기적으로 확인해 반드시 한 번 끝낸다.
+        let watchdog = DispatchSource.makeTimerSource(queue: queue)
         func finish() {
             guard !finished else { return }
             finished = true
+            watchdog.cancel()
             input.markAsFinished()
             group.leave()
         }
+        watchdog.schedule(deadline: .now() + BitrateTranscoder.watchdogInterval,
+                          repeating: BitrateTranscoder.watchdogInterval)
+        watchdog.setEventHandler {
+            if self.isCancelled || writer.status == .failed { finish() }
+        }
+        watchdog.resume()
         input.requestMediaDataWhenReady(on: queue) {
             guard !finished else { return }
             while input.isReadyForMoreMediaData {

@@ -1,0 +1,248 @@
+import AVFoundation
+
+/// 평균 비트레이트를 지정하는 H.264 재인코딩.
+/// AVAssetExportSession 프리셋은 비트레이트를 정할 수 없어 같은 해상도라도 결과
+/// 파일이 커지고 업로드가 길어진다 — AVAssetReader/AVAssetWriter 로 직접 인코딩한다.
+final class BitrateTranscoder {
+    private static let wideMajor: CGFloat = 16
+    private static let wideMinor: CGFloat = 9
+    private static let evenAlignment = 2
+    private static let keyFrameIntervalSeconds: Float = 2
+    private static let defaultFrameRate: Float = 30
+    private static let audioBitrate = 128_000
+    private static let maxAudioChannels: UInt32 = 2
+    private static let defaultAudioSampleRate: Double = 44_100
+    private static let maxAudioSampleRate: Double = 48_000
+    private static let pcmBitDepth = 16
+    private static let progressScale = 100.0
+    private static let progressInterval: CFTimeInterval = 0.1
+
+    private let asset: AVAsset
+    private let videoTrack: AVAssetTrack
+    private let outputURL: URL
+    private let bitrate: Int
+    private let maxShortSide: CGFloat
+    private let timeRange: CMTimeRange
+    private let includeAudio: Bool
+
+    private let lock = NSLock()
+    private var cancelled = false
+    private var reader: AVAssetReader?
+    private var writer: AVAssetWriter?
+
+    init(asset: AVAsset, videoTrack: AVAssetTrack, outputURL: URL, bitrate: Int,
+         maxShortSide: Int, timeRange: CMTimeRange, includeAudio: Bool) {
+        self.asset = asset
+        self.videoTrack = videoTrack
+        self.outputURL = outputURL
+        self.bitrate = bitrate
+        self.maxShortSide = CGFloat(maxShortSide)
+        self.timeRange = timeRange
+        self.includeAudio = includeAudio
+    }
+
+    /// HDR 원본은 8bit 변환 시 색이 바랠 수 있어 프리셋 경로로 둔다.
+    static func supports(_ track: AVAssetTrack) -> Bool {
+        if #available(iOS 14.0, *) {
+            return !track.hasMediaCharacteristic(.containsHDRVideo)
+        }
+        return true
+    }
+
+    var isCancelled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let reader = self.reader
+        let writer = self.writer
+        lock.unlock()
+        reader?.cancelReading()
+        writer?.cancelWriting()
+    }
+
+    /// [completion] 은 (성공 여부, 취소 여부) 로 임의 스레드에서 한 번 호출된다.
+    func start(progress: @escaping (Double) -> Void,
+               completion: @escaping (Bool, Bool) -> Void) {
+        do {
+            try run(progress: progress, completion: completion)
+        } catch {
+            cleanUpOutput()
+            completion(false, isCancelled)
+        }
+    }
+
+    private func outputSize() -> CGSize {
+        let natural = videoTrack.naturalSize
+        let width = abs(natural.width)
+        let height = abs(natural.height)
+        let shortSide = min(width, height)
+        let longSide = max(width, height)
+        guard shortSide > 0 else { return natural }
+        let maxLongSide = maxShortSide * BitrateTranscoder.wideMajor / BitrateTranscoder.wideMinor
+        let scale = min(1, maxShortSide / shortSide, maxLongSide / longSide)
+        return CGSize(width: BitrateTranscoder.even(width * scale),
+                      height: BitrateTranscoder.even(height * scale))
+    }
+
+    private static func even(_ value: CGFloat) -> CGFloat {
+        let rounded = Int(value.rounded())
+        let aligned = rounded - rounded % evenAlignment
+        return CGFloat(max(aligned, evenAlignment))
+    }
+
+    private func run(progress: @escaping (Double) -> Void,
+                     completion: @escaping (Bool, Bool) -> Void) throws {
+        let reader = try AVAssetReader(asset: asset)
+        reader.timeRange = timeRange
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = true
+
+        let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        ])
+        videoOutput.alwaysCopiesSampleData = false
+        guard reader.canAdd(videoOutput) else { throw TranscodeError.setup }
+        reader.add(videoOutput)
+
+        let size = outputSize()
+        let frameRate = videoTrack.nominalFrameRate > 0 ? videoTrack.nominalFrameRate : BitrateTranscoder.defaultFrameRate
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: size.width,
+            AVVideoHeightKey: size.height,
+            AVVideoScalingModeKey: AVVideoScalingModeResizeAspect,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: bitrate,
+                AVVideoMaxKeyFrameIntervalKey: Int(frameRate * BitrateTranscoder.keyFrameIntervalSeconds),
+                AVVideoExpectedSourceFrameRateKey: frameRate,
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+            ],
+        ])
+        videoInput.expectsMediaDataInRealTime = false
+        videoInput.transform = videoTrack.preferredTransform
+        guard writer.canAdd(videoInput) else { throw TranscodeError.setup }
+        writer.add(videoInput)
+
+        var audioPair: (AVAssetReaderTrackOutput, AVAssetWriterInput)?
+        if includeAudio, let audioTrack = asset.tracks(withMediaType: .audio).first {
+            audioPair = makeAudioPair(audioTrack, reader: reader, writer: writer)
+        }
+
+        lock.lock()
+        self.reader = reader
+        self.writer = writer
+        let cancelledBeforeStart = cancelled
+        lock.unlock()
+        if cancelledBeforeStart { throw TranscodeError.cancelled }
+
+        guard reader.startReading(), writer.startWriting() else { throw TranscodeError.setup }
+        writer.startSession(atSourceTime: timeRange.start)
+
+        let group = DispatchGroup()
+        let durationSeconds = max(timeRange.duration.seconds, Double.leastNonzeroMagnitude)
+        var lastProgressAt: CFTimeInterval = 0
+        pump(videoOutput, into: videoInput, label: "video", group: group) { buffer in
+            let elapsed = CMSampleBufferGetPresentationTimeStamp(buffer).seconds - self.timeRange.start.seconds
+            let now = CACurrentMediaTime()
+            if now - lastProgressAt >= BitrateTranscoder.progressInterval {
+                lastProgressAt = now
+                progress(min(max(elapsed / durationSeconds, 0), 1) * BitrateTranscoder.progressScale)
+            }
+        }
+        if let audio = audioPair {
+            pump(audio.0, into: audio.1, label: "audio", group: group, onBuffer: nil)
+        }
+
+        group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+            if self.isCancelled || reader.status == .failed || writer.status == .failed {
+                writer.cancelWriting()
+                self.cleanUpOutput()
+                completion(false, self.isCancelled)
+                return
+            }
+            writer.finishWriting {
+                let succeeded = writer.status == .completed
+                if !succeeded { self.cleanUpOutput() }
+                completion(succeeded, self.isCancelled)
+            }
+        }
+    }
+
+    private func makeAudioPair(_ track: AVAssetTrack, reader: AVAssetReader,
+                               writer: AVAssetWriter) -> (AVAssetReaderTrackOutput, AVAssetWriterInput)? {
+        var channels = BitrateTranscoder.maxAudioChannels
+        var sampleRate = BitrateTranscoder.defaultAudioSampleRate
+        if let description = track.formatDescriptions.first,
+           let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description as! CMFormatDescription)?.pointee {
+            if asbd.mChannelsPerFrame > 0 { channels = min(asbd.mChannelsPerFrame, BitrateTranscoder.maxAudioChannels) }
+            if asbd.mSampleRate > 0 { sampleRate = min(asbd.mSampleRate, BitrateTranscoder.maxAudioSampleRate) }
+        }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVNumberOfChannelsKey: channels,
+            AVSampleRateKey: sampleRate,
+            AVLinearPCMBitDepthKey: BitrateTranscoder.pcmBitDepth,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ])
+        output.alwaysCopiesSampleData = false
+        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVNumberOfChannelsKey: channels,
+            AVSampleRateKey: sampleRate,
+            AVEncoderBitRateKey: BitrateTranscoder.audioBitrate,
+        ])
+        input.expectsMediaDataInRealTime = false
+        guard reader.canAdd(output), writer.canAdd(input) else { return nil }
+        reader.add(output)
+        writer.add(input)
+        return (output, input)
+    }
+
+    /// 출력이 끝나거나 취소·실패하면 입력을 닫고 group 을 한 번만 떠난다.
+    private func pump(_ output: AVAssetReaderTrackOutput, into input: AVAssetWriterInput,
+                      label: String, group: DispatchGroup,
+                      onBuffer: ((CMSampleBuffer) -> Void)?) {
+        group.enter()
+        let queue = DispatchQueue(label: "video_compress.bitrate.\(label)")
+        var finished = false
+        input.requestMediaDataWhenReady(on: queue) {
+            guard !finished else { return }
+            while input.isReadyForMoreMediaData {
+                if self.isCancelled {
+                    finished = true
+                    input.markAsFinished()
+                    group.leave()
+                    return
+                }
+                guard let buffer = output.copyNextSampleBuffer() else {
+                    finished = true
+                    input.markAsFinished()
+                    group.leave()
+                    return
+                }
+                onBuffer?(buffer)
+                if !input.append(buffer) {
+                    finished = true
+                    input.markAsFinished()
+                    group.leave()
+                    return
+                }
+            }
+        }
+    }
+
+    private func cleanUpOutput() {
+        try? FileManager.default.removeItem(at: outputURL)
+    }
+
+    private enum TranscodeError: Error {
+        case setup
+        case cancelled
+    }
+}

@@ -4,6 +4,7 @@ import AVFoundation
 public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
     private let channelName = "video_compress"
     private var exporter: AVAssetExportSession? = nil
+    private var bitrateTranscoder: BitrateTranscoder? = nil
     private var stopCommand = false
     private let channel: FlutterMethodChannel
     private let avController = AvController()
@@ -42,8 +43,10 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
             let duration = args!["duration"] as? Double
             let includeAudio = args!["includeAudio"] as? Bool
             let frameRate = args!["frameRate"] as? Int
+            let targetBitrate = args!["targetBitrate"] as? Int
+            let maxShortSide = args!["maxShortSide"] as? Int
             compressVideo(path, quality, deleteOrigin, startTime, duration, includeAudio,
-                          frameRate, result)
+                          frameRate, targetBitrate, maxShortSide, result)
         case "cancelCompression":
             cancelCompression(result)
         case "deleteAllCache":
@@ -180,6 +183,7 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
     
     private func compressVideo(_ path: String,_ quality: NSNumber,_ deleteOrigin: Bool,_ startTime: Double?,
                                _ duration: Double?,_ includeAudio: Bool?,_ frameRate: Int?,
+                               _ targetBitrate: Int?,_ maxShortSide: Int?,
                                _ result: @escaping FlutterResult) {
         let sourceVideoUrl = Utility.getPathUrl(path)
         let sourceVideoType = "mp4"
@@ -207,6 +211,13 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         let timeRange: CMTimeRange = CMTimeRangeMake(start: cmStartTime, duration: cmDurationTime)
         
         let isIncludeAudio = includeAudio != nil ? includeAudio! : true
+
+        if let targetBitrate = targetBitrate, BitrateTranscoder.supports(sourceVideoTrack) {
+            compressWithBitrate(path, sourceVideoAsset, sourceVideoTrack, compressionUrl, targetBitrate,
+                                maxShortSide ?? SwiftVideoCompressPlugin.defaultMaxShortSide,
+                                timeRange, isIncludeAudio, deleteOrigin, result)
+            return
+        }
 
         let session = getComposition(isIncludeAudio, timeRange, sourceVideoTrack)
         
@@ -261,9 +272,50 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         self.exporter = exporter
     }
     
+    private static let defaultMaxShortSide = 720
+
+    /// 목표 비트레이트 재인코딩. 결과·취소 JSON 형식은 프리셋 경로와 같다.
+    private func compressWithBitrate(_ path: String,_ asset: AVAsset,_ track: AVAssetTrack,
+                                     _ outputUrl: URL,_ bitrate: Int,_ maxShortSide: Int,
+                                     _ timeRange: CMTimeRange,_ includeAudio: Bool,
+                                     _ deleteOrigin: Bool,_ result: @escaping FlutterResult) {
+        Utility.deleteFile(outputUrl.absoluteString)
+        let transcoder = BitrateTranscoder(asset: asset, videoTrack: track, outputURL: outputUrl,
+                                           bitrate: bitrate, maxShortSide: maxShortSide,
+                                           timeRange: timeRange, includeAudio: includeAudio)
+        bitrateTranscoder = transcoder
+        DispatchQueue.global(qos: .userInitiated).async {
+            transcoder.start(progress: { progress in
+                DispatchQueue.main.async {
+                    if !self.stopCommand {
+                        self.channel.invokeMethod("updateProgress", arguments: "\(progress)")
+                    }
+                }
+            }, completion: { succeeded, cancelled in
+                DispatchQueue.main.async {
+                    self.bitrateTranscoder = nil
+                    if cancelled || self.stopCommand {
+                        self.stopCommand = false
+                        var json = self.getMediaInfoJson(path)
+                        json["isCancel"] = true
+                        return result(Utility.keyValueToJson(json))
+                    }
+                    guard succeeded else { return result(nil) }
+                    if deleteOrigin {
+                        try? FileManager.default.removeItem(atPath: path)
+                    }
+                    var json = self.getMediaInfoJson(Utility.excludeEncoding(outputUrl.path))
+                    json["isCancel"] = false
+                    result(Utility.keyValueToJson(json))
+                }
+            })
+        }
+    }
+
     private func cancelCompression(_ result: FlutterResult) {
         stopCommand = true
         exporter?.cancelExport()
+        bitrateTranscoder?.cancel()
         result("")
     }
     

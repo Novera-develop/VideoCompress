@@ -5,6 +5,7 @@ import android.net.Uri
 import android.util.Log
 import com.otaliastudios.transcoder.Transcoder
 import com.otaliastudios.transcoder.TranscoderListener
+import com.otaliastudios.transcoder.resize.AtMostResizer
 import com.otaliastudios.transcoder.source.TrimDataSource
 import com.otaliastudios.transcoder.source.UriDataSource
 import com.otaliastudios.transcoder.strategy.DefaultAudioStrategy
@@ -82,6 +83,8 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
                 val duration = call.argument<Int>("duration")
                 val includeAudio = call.argument<Boolean>("includeAudio") ?: true
                 val frameRate = if (call.argument<Int>("frameRate")==null) 30 else call.argument<Int>("frameRate")
+                val targetBitrate = call.argument<Int>("targetBitrate")
+                val maxShortSide = call.argument<Int>("maxShortSide")
 
                 val tempDir: String = context.getExternalFilesDir("video_compress")!!.absolutePath
                 val out = SimpleDateFormat("yyyy-MM-dd hh-mm-ss").format(Date())
@@ -125,14 +128,28 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
                     }                    
                 }
 
+                if (targetBitrate != null) {
+                    // 프리셋 대신 평균 비트레이트를 지정한다. 짧은 변 maxShortSide,
+                    // 긴 변은 그 16:9 비율 이하(원본보다 키우지 않음).
+                    val minor = maxShortSide ?: DEFAULT_MAX_SHORT_SIDE
+                    val major = minor * WIDE_MAJOR / WIDE_MINOR
+                    videoTrackStrategy = DefaultVideoStrategy.Builder()
+                        .addResizer(AtMostResizer(minor, major))
+                        .bitRate(targetBitrate.toLong())
+                        .frameRate(frameRate!!) // will be capped to the input frameRate
+                        .keyFrameInterval(TARGET_KEY_FRAME_INTERVAL)
+                        .build()
+                }
+
                 audioTrackStrategy = if (includeAudio) {
                     val sampleRate = DefaultAudioStrategy.SAMPLE_RATE_AS_INPUT
                     val channels = DefaultAudioStrategy.CHANNELS_AS_INPUT
 
-                    DefaultAudioStrategy.builder()
+                    val audioBuilder = DefaultAudioStrategy.builder()
                         .channels(channels)
                         .sampleRate(sampleRate)
-                        .build()
+                    if (targetBitrate != null) audioBuilder.bitRate(TARGET_AUDIO_BITRATE)
+                    audioBuilder.build()
                 } else {
                     RemoveTrackStrategy()
                 }
@@ -197,6 +214,11 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
 
     companion object {
         private const val TAG = "video_compress"
+        private const val DEFAULT_MAX_SHORT_SIDE = 720
+        private const val WIDE_MAJOR = 16
+        private const val WIDE_MINOR = 9
+        private const val TARGET_KEY_FRAME_INTERVAL = 2f
+        private const val TARGET_AUDIO_BITRATE = 128_000L
     }
 
 }

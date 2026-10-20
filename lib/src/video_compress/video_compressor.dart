@@ -112,6 +112,10 @@ extension Compress on IVideoCompress {
   /// determine whether to delete his source file by [deleteOrigin]
   /// optional parameters [startTime] [duration] [includeAudio] [frameRate]
   ///
+  /// [targetBitrate](bps)를 주면 [quality] 프리셋 대신 평균 비트레이트를 지정해
+  /// H.264 로 인코딩한다. 이때 짧은 변은 [maxShortSide], 긴 변은 그 16:9 비율
+  /// 이하로 줄인다(원본보다 키우지 않는다).
+  ///
   /// ## example
   /// ```dart
   /// final info = await _flutterVideoCompress.compressVideo(
@@ -128,6 +132,8 @@ extension Compress on IVideoCompress {
     int? duration,
     bool? includeAudio,
     int frameRate = 30,
+    int? targetBitrate,
+    int? maxShortSide,
   }) async {
     try {
       if (isCompressing) {
@@ -151,6 +157,8 @@ extension Compress on IVideoCompress {
         'duration': duration,
         'includeAudio': includeAudio,
         'frameRate': frameRate,
+        'targetBitrate': targetBitrate,
+        'maxShortSide': maxShortSide,
       });
 
       // ignore: invalid_use_of_protected_member

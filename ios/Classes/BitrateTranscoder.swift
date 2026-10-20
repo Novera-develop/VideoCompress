@@ -54,14 +54,12 @@ final class BitrateTranscoder {
         return cancelled
     }
 
+    /// 취소는 플래그만 세운다. reader/writer 취소는 pump 가 모두 끝난 뒤 완료
+    /// 경로에서 한 번만 한다 — append 와 cancelWriting 을 동시에 부르면 안 된다.
     func cancel() {
         lock.lock()
         cancelled = true
-        let reader = self.reader
-        let writer = self.writer
         lock.unlock()
-        reader?.cancelReading()
-        writer?.cancelWriting()
     }
 
     /// [completion] 은 (성공 여부, 취소 여부) 로 임의 스레드에서 한 번 호출된다.
@@ -145,7 +143,7 @@ final class BitrateTranscoder {
         let group = DispatchGroup()
         let durationSeconds = max(timeRange.duration.seconds, Double.leastNonzeroMagnitude)
         var lastProgressAt: CFTimeInterval = 0
-        pump(videoOutput, into: videoInput, label: "video", group: group) { buffer in
+        pump(videoOutput, into: videoInput, writer: writer, label: "video", group: group) { buffer in
             let elapsed = CMSampleBufferGetPresentationTimeStamp(buffer).seconds - self.timeRange.start.seconds
             let now = CACurrentMediaTime()
             if now - lastProgressAt >= BitrateTranscoder.progressInterval {
@@ -154,11 +152,12 @@ final class BitrateTranscoder {
             }
         }
         if let audio = audioPair {
-            pump(audio.0, into: audio.1, label: "audio", group: group, onBuffer: nil)
+            pump(audio.0, into: audio.1, writer: writer, label: "audio", group: group, onBuffer: nil)
         }
 
         group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
             if self.isCancelled || reader.status == .failed || writer.status == .failed {
+                reader.cancelReading()
                 writer.cancelWriting()
                 self.cleanUpOutput()
                 completion(false, self.isCancelled)
@@ -205,35 +204,29 @@ final class BitrateTranscoder {
     }
 
     /// 출력이 끝나거나 취소·실패하면 입력을 닫고 group 을 한 번만 떠난다.
+    /// append·markAsFinished 는 이 입력의 큐에서만 부른다.
     private func pump(_ output: AVAssetReaderTrackOutput, into input: AVAssetWriterInput,
-                      label: String, group: DispatchGroup,
+                      writer: AVAssetWriter, label: String, group: DispatchGroup,
                       onBuffer: ((CMSampleBuffer) -> Void)?) {
         group.enter()
         let queue = DispatchQueue(label: "video_compress.bitrate.\(label)")
         var finished = false
+        func finish() {
+            guard !finished else { return }
+            finished = true
+            input.markAsFinished()
+            group.leave()
+        }
         input.requestMediaDataWhenReady(on: queue) {
             guard !finished else { return }
             while input.isReadyForMoreMediaData {
-                if self.isCancelled {
-                    finished = true
-                    input.markAsFinished()
-                    group.leave()
-                    return
-                }
-                guard let buffer = output.copyNextSampleBuffer() else {
-                    finished = true
-                    input.markAsFinished()
-                    group.leave()
-                    return
-                }
+                if self.isCancelled { return finish() }
+                guard let buffer = output.copyNextSampleBuffer() else { return finish() }
                 onBuffer?(buffer)
-                if !input.append(buffer) {
-                    finished = true
-                    input.markAsFinished()
-                    group.leave()
-                    return
-                }
+                if !input.append(buffer) { return finish() }
             }
+            // 입력이 준비되지 않은 채 깨어나도 취소·실패면 여기서 끝낸다.
+            if self.isCancelled || writer.status == .failed { finish() }
         }
     }
 

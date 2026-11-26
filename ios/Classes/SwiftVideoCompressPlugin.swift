@@ -168,19 +168,6 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         }
     }
     
-    private func getComposition(_ isIncludeAudio: Bool,_ timeRange: CMTimeRange, _ sourceVideoTrack: AVAssetTrack)->AVAsset {
-        let composition = AVMutableComposition()
-        if !isIncludeAudio {
-            let compressionVideoTrack = composition.addMutableTrack(withMediaType: AVMediaType.video, preferredTrackID: kCMPersistentTrackID_Invalid)
-            compressionVideoTrack!.preferredTransform = sourceVideoTrack.preferredTransform
-            try? compressionVideoTrack!.insertTimeRange(timeRange, of: sourceVideoTrack, at: CMTime.zero)
-        } else {
-            return sourceVideoTrack.asset!
-        }
-        
-        return composition    
-    }
-    
     private func compressVideo(_ path: String,_ quality: NSNumber,_ deleteOrigin: Bool,_ startTime: Double?,
                                _ duration: Double?,_ includeAudio: Bool?,_ frameRate: Int?,
                                _ targetBitrate: Int?,_ maxShortSide: Int?,
@@ -199,16 +186,9 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         let compressionUrl =
         Utility.getPathUrl("\(Utility.basePath())/\(Utility.getFileName(path))\(uuid.uuidString).\(sourceVideoType)")
 
-        let timescale = sourceVideoAsset.duration.timescale
-        let minStartTime = Double(startTime ?? 0)
-        
-        let videoDuration = sourceVideoAsset.duration.seconds
-        let minDuration = Double(duration ?? videoDuration)
-        let maxDurationTime = minStartTime + minDuration < videoDuration ? minDuration : videoDuration
-        
-        let cmStartTime = CMTimeMakeWithSeconds(minStartTime, preferredTimescale: timescale)
-        let cmDurationTime = CMTimeMakeWithSeconds(maxDurationTime, preferredTimescale: timescale)
-        let timeRange: CMTimeRange = CMTimeRangeMake(start: cmStartTime, duration: cmDurationTime)
+        // 시작·길이를 원본 길이 안으로 맞춘 구간(비트레이트·프리셋 경로 공통).
+        let timeRange = PresetComposition.timeRange(asset: sourceVideoAsset,
+                                                    startTime: startTime, duration: duration)
         
         let isIncludeAudio = includeAudio != nil ? includeAudio! : true
 
@@ -219,7 +199,10 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
             return
         }
 
-        let session = getComposition(isIncludeAudio, timeRange, sourceVideoTrack)
+        // 프리셋 경로(HDR 등): 구간·소리를 자산에 담는다. exporter.timeRange 는 다시 주지 않는다
+        // (예전엔 소리 있으면 구간 무시, 소리 없으면 시작을 두 번 적용).
+        let session = PresetComposition.make(asset: sourceVideoAsset, videoTrack: sourceVideoTrack,
+                                             timeRange: timeRange, includeAudio: isIncludeAudio)
         
         let exporter = AVAssetExportSession(asset: session, presetName: getExportPreset(quality))!
         
@@ -228,13 +211,9 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         exporter.shouldOptimizeForNetworkUse = true
         
         if frameRate != nil {
-            let videoComposition = AVMutableVideoComposition(propertiesOf: sourceVideoAsset)
+            let videoComposition = AVMutableVideoComposition(propertiesOf: session)
             videoComposition.frameDuration = CMTimeMake(value: 1, timescale: Int32(frameRate!))
             exporter.videoComposition = videoComposition
-        }
-        
-        if !isIncludeAudio {
-            exporter.timeRange = timeRange
         }
         
         Utility.deleteFile(compressionUrl.absoluteString)

@@ -45,8 +45,9 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
             let frameRate = args!["frameRate"] as? Int
             let targetBitrate = args!["targetBitrate"] as? Int
             let maxShortSide = args!["maxShortSide"] as? Int
+            let edit = VideoEditSpec(args!["edit"] as? [String: Any])
             compressVideo(path, quality, deleteOrigin, startTime, duration, includeAudio,
-                          frameRate, targetBitrate, maxShortSide, result)
+                          frameRate, targetBitrate, maxShortSide, edit, result)
         case "cancelCompression":
             cancelCompression(result)
         case "deleteAllCache":
@@ -171,6 +172,7 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
     private func compressVideo(_ path: String,_ quality: NSNumber,_ deleteOrigin: Bool,_ startTime: Double?,
                                _ duration: Double?,_ includeAudio: Bool?,_ frameRate: Int?,
                                _ targetBitrate: Int?,_ maxShortSide: Int?,
+                               _ edit: VideoEditSpec?,
                                _ result: @escaping FlutterResult) {
         let sourceVideoUrl = Utility.getPathUrl(path)
         let sourceVideoType = "mp4"
@@ -191,11 +193,16 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
                                                     startTime: startTime, duration: duration)
         
         let isIncludeAudio = includeAudio != nil ? includeAudio! : true
+        // 편집(자르기·회전·색·덧그림). 아무것도 안 바꾸면 지금 경로 그대로.
+        let pipeline: EditPipeline? = edit.flatMap { spec in
+            spec.isIdentity ? nil : EditPipeline(spec: spec, naturalSize: sourceVideoTrack.naturalSize,
+                                                 preferredTransform: sourceVideoTrack.preferredTransform)
+        }
 
         if let targetBitrate = targetBitrate, BitrateTranscoder.supports(sourceVideoTrack) {
             compressWithBitrate(path, sourceVideoAsset, sourceVideoTrack, compressionUrl, targetBitrate,
                                 maxShortSide ?? SwiftVideoCompressPlugin.defaultMaxShortSide,
-                                timeRange, isIncludeAudio, deleteOrigin, result)
+                                timeRange, isIncludeAudio, pipeline, deleteOrigin, result)
             return
         }
 
@@ -210,7 +217,9 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         exporter.outputFileType = AVFileType.mp4
         exporter.shouldOptimizeForNetworkUse = true
         
-        if frameRate != nil {
+        if let pipeline = pipeline {
+            exporter.videoComposition = pipeline.videoComposition(for: session, frameRate: frameRate)
+        } else if frameRate != nil {
             let videoComposition = AVMutableVideoComposition(propertiesOf: session)
             videoComposition.frameDuration = CMTimeMake(value: 1, timescale: Int32(frameRate!))
             exporter.videoComposition = videoComposition
@@ -257,11 +266,12 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
     private func compressWithBitrate(_ path: String,_ asset: AVAsset,_ track: AVAssetTrack,
                                      _ outputUrl: URL,_ bitrate: Int,_ maxShortSide: Int,
                                      _ timeRange: CMTimeRange,_ includeAudio: Bool,
+                                     _ edit: EditPipeline?,
                                      _ deleteOrigin: Bool,_ result: @escaping FlutterResult) {
         Utility.deleteFile(outputUrl.absoluteString)
         let transcoder = BitrateTranscoder(asset: asset, videoTrack: track, outputURL: outputUrl,
                                            bitrate: bitrate, maxShortSide: maxShortSide,
-                                           timeRange: timeRange, includeAudio: includeAudio)
+                                           timeRange: timeRange, includeAudio: includeAudio, edit: edit)
         bitrateTranscoder = transcoder
         DispatchQueue.global(qos: .userInitiated).async {
             transcoder.start(progress: { progress in

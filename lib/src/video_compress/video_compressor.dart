@@ -134,6 +134,7 @@ extension Compress on IVideoCompress {
     int frameRate = 30,
     int? targetBitrate,
     int? maxShortSide,
+    VideoEdit? edit,
   }) async {
     try {
       if (isCompressing) {
@@ -159,6 +160,7 @@ extension Compress on IVideoCompress {
         'frameRate': frameRate,
         'targetBitrate': targetBitrate,
         'maxShortSide': maxShortSide,
+        if (edit != null) 'edit': edit.toMap(),
       });
 
       // ignore: invalid_use_of_protected_member

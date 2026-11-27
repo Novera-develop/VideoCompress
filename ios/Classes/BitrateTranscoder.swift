@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreImage
 
 /// 평균 비트레이트를 지정하는 H.264 재인코딩.
 /// AVAssetExportSession 프리셋은 비트레이트를 정할 수 없어 같은 해상도라도 결과
@@ -31,8 +32,14 @@ final class BitrateTranscoder {
     private var reader: AVAssetReader?
     private var writer: AVAssetWriter?
 
+    /// 편집(자르기·회전·색·덧그림). 있으면 방향을 픽셀에 굽고 프레임마다 Core Image 로 그린다.
+    private let edit: EditPipeline?
+    private lazy var ciContext = CIContext(options: [.cacheIntermediates: false])
+
     init(asset: AVAsset, videoTrack: AVAssetTrack, outputURL: URL, bitrate: Int,
-         maxShortSide: Int, timeRange: CMTimeRange, includeAudio: Bool) {
+         maxShortSide: Int, timeRange: CMTimeRange, includeAudio: Bool,
+         edit: EditPipeline? = nil) {
+        self.edit = edit
         self.asset = asset
         self.videoTrack = videoTrack
         self.outputURL = outputURL
@@ -75,7 +82,7 @@ final class BitrateTranscoder {
     }
 
     private func outputSize() -> CGSize {
-        let natural = videoTrack.naturalSize
+        let natural = edit?.editedSize ?? videoTrack.naturalSize
         let width = abs(natural.width)
         let height = abs(natural.height)
         let shortSide = min(width, height)
@@ -100,8 +107,9 @@ final class BitrateTranscoder {
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
         writer.shouldOptimizeForNetworkUse = true
 
+        let pixelFormat = edit == nil ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
         let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
         ])
         videoOutput.alwaysCopiesSampleData = false
         guard reader.canAdd(videoOutput) else { throw TranscodeError.setup }
@@ -122,9 +130,17 @@ final class BitrateTranscoder {
             ],
         ])
         videoInput.expectsMediaDataInRealTime = false
-        videoInput.transform = videoTrack.preferredTransform
+        // 편집이 있으면 방향을 픽셀에 구워 넣으므로 재생 회전 정보는 비운다.
+        videoInput.transform = edit == nil ? videoTrack.preferredTransform : .identity
         guard writer.canAdd(videoInput) else { throw TranscodeError.setup }
         writer.add(videoInput)
+        let adaptor = edit == nil ? nil : AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: videoInput,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: size.width,
+                kCVPixelBufferHeightKey as String: size.height,
+            ])
 
         var audioPair: (AVAssetReaderTrackOutput, AVAssetWriterInput)?
         if includeAudio, let audioTrack = asset.tracks(withMediaType: .audio).first {
@@ -144,7 +160,14 @@ final class BitrateTranscoder {
         let group = DispatchGroup()
         let durationSeconds = max(timeRange.duration.seconds, Double.leastNonzeroMagnitude)
         var lastProgressAt: CFTimeInterval = 0
-        pump(videoOutput, into: videoInput, writer: writer, label: "video", group: group) { buffer in
+        let appendVideo: (CMSampleBuffer) -> Bool
+        if let edit = edit, let adaptor = adaptor {
+            appendVideo = { buffer in self.appendEdited(buffer, edit: edit, adaptor: adaptor, size: size) }
+        } else {
+            appendVideo = { buffer in videoInput.append(buffer) }
+        }
+        pump(videoOutput, into: videoInput, writer: writer, label: "video", group: group,
+             append: appendVideo) { buffer in
             let elapsed = CMSampleBufferGetPresentationTimeStamp(buffer).seconds - self.timeRange.start.seconds
             let now = CACurrentMediaTime()
             if now - lastProgressAt >= BitrateTranscoder.progressInterval {
@@ -153,7 +176,8 @@ final class BitrateTranscoder {
             }
         }
         if let audio = audioPair {
-            pump(audio.0, into: audio.1, writer: writer, label: "audio", group: group, onBuffer: nil)
+            pump(audio.0, into: audio.1, writer: writer, label: "audio", group: group,
+                 append: { buffer in audio.1.append(buffer) }, onBuffer: nil)
         }
 
         group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
@@ -208,6 +232,7 @@ final class BitrateTranscoder {
     /// append·markAsFinished 는 이 입력의 큐에서만 부른다.
     private func pump(_ output: AVAssetReaderTrackOutput, into input: AVAssetWriterInput,
                       writer: AVAssetWriter, label: String, group: DispatchGroup,
+                      append: @escaping (CMSampleBuffer) -> Bool,
                       onBuffer: ((CMSampleBuffer) -> Void)?) {
         group.enter()
         let queue = DispatchQueue(label: "video_compress.bitrate.\(label)")
@@ -234,11 +259,25 @@ final class BitrateTranscoder {
                 if self.isCancelled { return finish() }
                 guard let buffer = output.copyNextSampleBuffer() else { return finish() }
                 onBuffer?(buffer)
-                if !input.append(buffer) { return finish() }
+                if !append(buffer) { return finish() }
             }
             // 입력이 준비되지 않은 채 깨어나도 취소·실패면 여기서 끝낸다.
             if self.isCancelled || writer.status == .failed { finish() }
         }
+    }
+
+    /// 편집을 적용한 프레임을 어댑터 풀 버퍼에 그려 같은 시각으로 넣는다.
+    private func appendEdited(_ buffer: CMSampleBuffer, edit: EditPipeline,
+                              adaptor: AVAssetWriterInputPixelBufferAdaptor, size: CGSize) -> Bool {
+        guard let source = CMSampleBufferGetImageBuffer(buffer),
+              let pool = adaptor.pixelBufferPool else { return false }
+        var target: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &target) == kCVReturnSuccess,
+              let output = target else { return false }
+        let edited = edit.apply(CIImage(cvPixelBuffer: source), outputSize: size)
+        ciContext.render(edited, to: output, bounds: CGRect(origin: .zero, size: size),
+                         colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        return adaptor.append(output, withPresentationTime: CMSampleBufferGetPresentationTimeStamp(buffer))
     }
 
     private func cleanUpOutput() {

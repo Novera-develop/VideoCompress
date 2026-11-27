@@ -3,6 +3,7 @@ version '1.0-SNAPSHOT'
 
 buildscript {
     ext.kotlin_version = '1.9.10'
+    ext.media3_version = '1.9.2'
     repositories {
         google()
         mavenCentral()
@@ -32,7 +33,8 @@ android {
         namespace 'com.example.video_compress'
     }
     
-    compileSdk 34
+    // Media3 1.9.2 는 compileSdk 35 이상을 요구한다.
+    compileSdk 35
 
     compileOptions {
         sourceCompatibility 1.8
@@ -46,7 +48,8 @@ android {
         main.java.srcDirs += 'src/main/kotlin'
     }
     defaultConfig {
-        minSdkVersion 21
+        // Media3 는 minSdk 23(앱은 26).
+        minSdkVersion 23
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
     lintOptions {
@@ -57,4 +60,9 @@ android {
 dependencies {
     implementation "org.jetbrains.kotlin:kotlin-stdlib-jdk8:$kotlin_version"
     implementation 'com.otaliastudios:transcoder:0.10.5'
+    // 동영상 편집(덧그림·자르기·회전·색)이 있을 때만 쓰는 경로. 앱의 video_player_android 가
+    // 쓰는 media3-exoplayer 와 같은 버전이어야 한다(모듈 버전이 섞이면 안 됨).
+    implementation "androidx.media3:media3-transformer:$media3_version"
+    implementation "androidx.media3:media3-effect:$media3_version"
+    implementation "androidx.media3:media3-common:$media3_version"
 }

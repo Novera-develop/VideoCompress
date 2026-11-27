@@ -34,6 +34,9 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
     private val TAG = "VideoCompressPlugin"
     private val LOG = Logger(TAG)
     private var transcodeFuture:Future<Void>? = null
+    // 편집이 있을 때 쓰는 Media3 경로와 그 결과 콜백(취소 때 null 로 답한다).
+    private var editTranscoder: MediaEditTranscoder? = null
+    private var editResult: MethodChannel.Result? = null
     var channelName = "video_compress"
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -73,6 +76,10 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
             }
             "cancelCompression" -> {
                 transcodeFuture?.cancel(true)
+                editTranscoder?.cancel()
+                editTranscoder = null
+                editResult?.success(null)
+                editResult = null
                 result.success(false);
             }
             "compressVideo" -> {
@@ -85,10 +92,17 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
                 val frameRate = if (call.argument<Int>("frameRate")==null) 30 else call.argument<Int>("frameRate")
                 val targetBitrate = call.argument<Int>("targetBitrate")
                 val maxShortSide = call.argument<Int>("maxShortSide")
+                val edit = VideoEditSpec.from(call.argument<Map<*, *>>("edit"))
 
                 val tempDir: String = context.getExternalFilesDir("video_compress")!!.absolutePath
                 val out = SimpleDateFormat("yyyy-MM-dd hh-mm-ss").format(Date())
                 val destPath: String = tempDir + File.separator + "VID_" + out + path.hashCode() + ".mp4"
+
+                if (edit != null && !edit.isIdentity) {
+                    startEditTranscode(context, channel, result, path, destPath, edit, startTime, duration,
+                        includeAudio, targetBitrate, maxShortSide ?: DEFAULT_MAX_SHORT_SIDE, deleteOrigin)
+                    return
+                }
 
                 var videoTrackStrategy: TrackStrategy = DefaultVideoStrategy.atMost(340).build();
                 val audioTrackStrategy: TrackStrategy
@@ -192,6 +206,49 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
             else -> {
                 result.notImplemented()
             }
+        }
+    }
+
+    /** 편집(자르기·회전·색·덧그림)이 있으면 Media3 로 굽는다. 결과 JSON 은 기존 경로와 같다. */
+    private fun startEditTranscode(
+        context: Context, channel: MethodChannel, result: MethodChannel.Result,
+        path: String, destPath: String, edit: VideoEditSpec, startTime: Int?, duration: Int?,
+        includeAudio: Boolean, targetBitrate: Int?, maxShortSide: Int, deleteOrigin: Boolean,
+    ) {
+        editResult = result
+        val transcoder = MediaEditTranscoder(
+            context, path, destPath, edit, startTime, duration, includeAudio, targetBitrate, maxShortSide,
+            object : MediaEditTranscoder.Listener {
+                override fun onProgress(percent: Double) {
+                    channel.invokeMethod("updateProgress", percent)
+                }
+
+                override fun onCompleted() {
+                    channel.invokeMethod("updateProgress", 100.00)
+                    val json = Utility(channelName).getMediaInfoJson(context, destPath)
+                    json.put("isCancel", false)
+                    editResult?.success(json.toString())
+                    editResult = null
+                    editTranscoder = null
+                    if (deleteOrigin) File(path).delete()
+                }
+
+                override fun onFailed(error: Throwable) {
+                    Log.e(TAG, "edit transcode failed", error)
+                    editResult?.success(null)
+                    editResult = null
+                    editTranscoder = null
+                }
+            },
+        )
+        editTranscoder = transcoder
+        try {
+            transcoder.start()
+        } catch (error: Exception) {
+            Log.e(TAG, "edit transcode start failed", error)
+            editResult?.success(null)
+            editResult = null
+            editTranscoder = null
         }
     }
 

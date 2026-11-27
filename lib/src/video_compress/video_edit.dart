@@ -4,7 +4,7 @@ import 'dart:ui' show Rect;
 /// 압축하면서 영상에 굽는 편집. 적용 순서: 원본 방향 맞춤 → 뒤집기 → 회전 → 자르기 →
 /// 색 행렬 → 덧그림 → 크기 맞춤.
 ///
-/// 지금은 iOS 만 적용한다([VideoEdit.supported]). Android 는 무시하고 편집 없이 압축한다.
+/// iOS(Core Image)·Android(Media3, 편집이 있을 때만) 모두 적용한다.
 class VideoEdit {
   const VideoEdit({
     this.rotationDegrees = 0,
@@ -33,7 +33,7 @@ class VideoEdit {
   static const int colorMatrixLength = 20;
 
   /// 편집을 실제로 굽는 플랫폼인지.
-  static bool get supported => Platform.isIOS;
+  static bool get supported => Platform.isIOS || Platform.isAndroid;
 
   Map<String, dynamic> toMap() => {
         'rotationDegrees': rotationDegrees,

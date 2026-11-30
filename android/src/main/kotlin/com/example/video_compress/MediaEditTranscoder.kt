@@ -51,6 +51,8 @@ class VideoEditMotionSpec(
     /** 보이는 구간(결과 영상 기준 ms, 끝은 포함하지 않음). null 이면 처음부터·끝까지. */
     val startMs: Int? = null,
     val endMs: Int? = null,
+    /** 구간 처음·끝에서 서서히 나타나고 사라지는 시간(ms). 0 이면 바로. */
+    val fadeMs: Int = 0,
 ) {
     companion object {
         fun from(map: Map<*, *>): VideoEditMotionSpec? {
@@ -67,6 +69,7 @@ class VideoEditMotionSpec(
                 RectF(left, top, left + width, top + height),
                 (map["startMs"] as? Number)?.toInt(),
                 (map["endMs"] as? Number)?.toInt(),
+                max((map["fadeMs"] as? Number)?.toInt() ?: 0, 0),
             )
         }
     }
@@ -78,18 +81,27 @@ class VideoEditMotionSpec(
 private class MotionBitmapOverlay(
     private val frames: List<Bitmap>,
     private val durationsMs: List<Int>,
-    private val settings: OverlaySettings,
-    private val hidden: OverlaySettings,
+    private val anchorX: Float,
+    private val anchorY: Float,
     private val startMs: Int?,
     private val endMs: Int?,
+    private val fadeMs: Int,
 ) : BitmapOverlay() {
     private val totalMs = max(durationsMs.sum(), 1)
 
-    private fun visibleAt(presentationTimeUs: Long): Boolean {
+    /** 불투명도 단계(0~ALPHA_STEPS)마다 만들어 둔 설정. */
+    private val settingsByStep = HashMap<Int, OverlaySettings>()
+
+    /** 구간 밖이면 0, 구간 처음·끝의 [fadeMs] 동안은 0~1 사이. */
+    private fun alphaAt(presentationTimeUs: Long): Float {
         val elapsedMs = presentationTimeUs / US_PER_MS
-        if (startMs != null && elapsedMs < startMs) return false
-        if (endMs != null && elapsedMs >= endMs) return false
-        return true
+        if (startMs != null && elapsedMs < startMs) return 0f
+        if (endMs != null && elapsedMs >= endMs) return 0f
+        if (fadeMs <= 0) return 1f
+        var value = 1f
+        if (startMs != null) value = min(value, (elapsedMs - startMs).toFloat() / fadeMs)
+        if (endMs != null) value = min(value, (endMs - elapsedMs).toFloat() / fadeMs)
+        return value.coerceIn(0f, 1f)
     }
 
     override fun getBitmap(presentationTimeUs: Long): Bitmap {
@@ -103,12 +115,20 @@ private class MotionBitmapOverlay(
         return frames.last()
     }
 
-    /** 보이는 구간 밖에서는 투명하게 둔다. */
-    override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings =
-        if (visibleAt(presentationTimeUs)) settings else hidden
+    /** 보이는 구간 밖에서는 투명하게, 구간 처음·끝에서는 서서히. */
+    override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings {
+        val step = (alphaAt(presentationTimeUs) * ALPHA_STEPS).roundToInt()
+        return settingsByStep.getOrPut(step) {
+            StaticOverlaySettings.Builder()
+                .setBackgroundFrameAnchor(anchorX, anchorY)
+                .setAlphaScale(step.toFloat() / ALPHA_STEPS)
+                .build()
+        }
+    }
 
     companion object {
         private const val US_PER_MS = 1000L
+        private const val ALPHA_STEPS = 20
 
         /** [output] 은 출력 화면(픽셀). 장면을 하나도 못 읽으면 null. */
         fun create(spec: VideoEditMotionSpec, output: Pair<Int, Int>): MotionBitmapOverlay? {
@@ -123,16 +143,15 @@ private class MotionBitmapOverlay(
             }
             if (frames.isEmpty()) return null
             // 덧그림 가운데를 자리의 가운데(NDC -1~1, 위가 +)에 놓는다.
-            val anchorX = spec.rect.centerX() * 2 - 1
-            val anchorY = 1 - spec.rect.centerY() * 2
-            val settings = StaticOverlaySettings.Builder()
-                .setBackgroundFrameAnchor(anchorX, anchorY)
-                .build()
-            val hidden = StaticOverlaySettings.Builder()
-                .setBackgroundFrameAnchor(anchorX, anchorY)
-                .setAlphaScale(0f)
-                .build()
-            return MotionBitmapOverlay(frames, durations, settings, hidden, spec.startMs, spec.endMs)
+            return MotionBitmapOverlay(
+                frames,
+                durations,
+                spec.rect.centerX() * 2 - 1,
+                1 - spec.rect.centerY() * 2,
+                spec.startMs,
+                spec.endMs,
+                spec.fadeMs,
+            )
         }
     }
 }

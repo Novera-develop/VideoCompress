@@ -12,6 +12,8 @@ struct VideoEditMotionSpec {
     /// 보이는 구간(결과 영상 기준 ms, 끝은 포함하지 않음). nil 이면 처음부터·끝까지.
     let startMs: Int?
     let endMs: Int?
+    /// 구간 처음·끝에서 서서히 나타나고 사라지는 시간(ms). 0 이면 바로.
+    let fadeMs: Int
 
     init?(_ map: [String: Any]) {
         guard let paths = map["framePaths"] as? [String],
@@ -27,6 +29,7 @@ struct VideoEditMotionSpec {
         rect = CGRect(x: left, y: top, width: width, height: height)
         startMs = (map["startMs"] as? NSNumber)?.intValue
         endMs = (map["endMs"] as? NSNumber)?.intValue
+        fadeMs = max((map["fadeMs"] as? NSNumber)?.intValue ?? 0, 0)
     }
 }
 
@@ -250,6 +253,7 @@ private final class MotionOverlay {
     private let rect: CGRect
     private let startMs: Int?
     private let endMs: Int?
+    private let fadeMs: Int
 
     init?(_ spec: VideoEditMotionSpec) {
         var loaded: [CIImage] = []
@@ -267,6 +271,20 @@ private final class MotionOverlay {
         rect = spec.rect
         startMs = spec.startMs
         endMs = spec.endMs
+        fadeMs = spec.fadeMs
+    }
+
+    /// 구간 처음·끝에서의 불투명도(0~1).
+    private func alpha(at elapsedMs: Int) -> CGFloat {
+        guard fadeMs > 0 else { return 1 }
+        var value: CGFloat = 1
+        if let startMs = startMs {
+            value = min(value, CGFloat(elapsedMs - startMs) / CGFloat(fadeMs))
+        }
+        if let endMs = endMs {
+            value = min(value, CGFloat(endMs - elapsedMs) / CGFloat(fadeMs))
+        }
+        return max(0, min(1, value))
     }
 
     /// [elapsedSeconds] 에 보일 장면을 [size](자른 화면) 안의 제자리에 놓은 그림. 보이는
@@ -289,10 +307,19 @@ private final class MotionOverlay {
                             y: (1 - rect.maxY) * size.height,
                             width: rect.width * size.width,
                             height: rect.height * size.height)
-        return frame
+        let placed = frame
             .transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
             .transformed(by: CGAffineTransform(scaleX: target.width / max(extent.width, 1),
                                                y: target.height / max(extent.height, 1)))
             .transformed(by: CGAffineTransform(translationX: target.minX, y: target.minY))
+        let opacity = alpha(at: elapsedMs)
+        if opacity >= 1 { return placed }
+        // 미리 곱한 색이라 네 채널을 같은 비율로 줄인다.
+        return placed.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: opacity, y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: opacity, z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: opacity, w: 0),
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: opacity),
+        ])
     }
 }

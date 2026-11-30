@@ -16,6 +16,7 @@ class VideoEditMotion {
     required this.rect,
     this.startMs,
     this.endMs,
+    this.fadeMs = 0,
   }) : assert(framePaths.length == durationsMs.length);
 
   final List<String> framePaths;
@@ -26,6 +27,10 @@ class VideoEditMotion {
   final int? startMs;
   final int? endMs;
 
+  /// 구간의 처음과 끝에서 서서히 나타나고 사라지는 시간(ms). 0 이면 바로 바뀐다.
+  /// [startMs] 가 없으면 처음에는, [endMs] 가 없으면 끝에는 걸지 않는다.
+  final int fadeMs;
+
   Map<String, dynamic> toMap() => {
         'framePaths': framePaths,
         'durationsMs': durationsMs,
@@ -35,6 +40,7 @@ class VideoEditMotion {
         'height': rect.height,
         if (startMs != null) 'startMs': startMs,
         if (endMs != null) 'endMs': endMs,
+        if (fadeMs > 0) 'fadeMs': fadeMs,
       };
 }
 

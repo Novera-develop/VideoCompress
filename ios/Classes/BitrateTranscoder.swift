@@ -274,7 +274,9 @@ final class BitrateTranscoder {
         var target: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &target) == kCVReturnSuccess,
               let output = target else { return false }
-        let edited = edit.apply(CIImage(cvPixelBuffer: source), outputSize: size)
+        let elapsed = CMSampleBufferGetPresentationTimeStamp(buffer).seconds - timeRange.start.seconds
+        let edited = edit.apply(CIImage(cvPixelBuffer: source), outputSize: size,
+                                elapsedSeconds: max(elapsed, 0))
         ciContext.render(edited, to: output, bounds: CGRect(origin: .zero, size: size),
                          colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
         return adaptor.append(output, withPresentationTime: CMSampleBufferGetPresentationTimeStamp(buffer))

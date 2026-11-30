@@ -1,8 +1,32 @@
 import AVFoundation
 import CoreImage
+import ImageIO
+
+/// 영상 위에서 되풀이해 움직이는 덧그림 하나(KIT-1130-1). 장면마다 투명 PNG 한 장.
+struct VideoEditMotionSpec {
+    let framePaths: [String]
+    /// 장면마다 머무는 시간(ms).
+    let durationsMs: [Int]
+    /// 자른 화면 기준 0~1(왼쪽 위 기준).
+    let rect: CGRect
+
+    init?(_ map: [String: Any]) {
+        guard let paths = map["framePaths"] as? [String],
+              let durations = (map["durationsMs"] as? [NSNumber])?.map({ $0.intValue }),
+              !paths.isEmpty, paths.count == durations.count,
+              let left = (map["left"] as? NSNumber)?.doubleValue,
+              let top = (map["top"] as? NSNumber)?.doubleValue,
+              let width = (map["width"] as? NSNumber)?.doubleValue,
+              let height = (map["height"] as? NSNumber)?.doubleValue,
+              width > 0, height > 0 else { return nil }
+        framePaths = paths
+        durationsMs = durations.map { max($0, 1) }
+        rect = CGRect(x: left, y: top, width: width, height: height)
+    }
+}
 
 /// 앱이 넘긴 동영상 편집 값(채널 `edit` 맵). 좌표·순서 계약은 KIT-1127-2 api.md:
-/// 방향 맞춤 → 뒤집기 → 회전 → 자르기 → 색 행렬 → 덧그림 → 크기 맞춤.
+/// 방향 맞춤 → 뒤집기 → 회전 → 자르기 → 색 행렬 → 덧그림 → 움직이는 덧그림 → 크기 맞춤.
 struct VideoEditSpec {
     /// 시계 방향 각도. 90 배수가 아니면 회전한 그림을 덮는 상자가 자르기 기준.
     let rotationDegrees: Double
@@ -13,6 +37,8 @@ struct VideoEditSpec {
     let colorMatrix: [CGFloat]?
     /// 투명 PNG. 자른 화면 전체에 늘려 얹는다.
     let overlayPath: String?
+    /// 움직이는 덧그림들(멈춘 덧그림 위에 순서대로).
+    let motions: [VideoEditMotionSpec]
 
     static let colorMatrixCount = 20
 
@@ -38,6 +64,7 @@ struct VideoEditSpec {
         }
         let path = map["overlayPath"] as? String
         overlayPath = (path?.isEmpty ?? true) ? nil : path
+        motions = (map["motions"] as? [[String: Any]] ?? []).compactMap { VideoEditMotionSpec($0) }
     }
 
     /// 아무것도 바꾸지 않으면 편집 없는 경로를 그대로 탄다.
@@ -45,6 +72,7 @@ struct VideoEditSpec {
         let fullCrop = cropRect == nil || cropRect == CGRect(x: 0, y: 0, width: 1, height: 1)
         let noRotation = rotationDegrees.truncatingRemainder(dividingBy: 360) == 0
         return fullCrop && noRotation && !flipHorizontal && colorMatrix == nil && overlayPath == nil
+            && motions.isEmpty
     }
 }
 
@@ -58,6 +86,7 @@ final class EditPipeline {
     private let spec: VideoEditSpec
     private let orientation: CGImagePropertyOrientation
     private let overlay: CIImage?
+    private let motions: [MotionOverlay]
 
     /// 편집한 화면 크기(자른 뒤, 크기 맞춤 전).
     let editedSize: CGSize
@@ -70,6 +99,7 @@ final class EditPipeline {
         } else {
             overlay = nil
         }
+        motions = spec.motions.compactMap { MotionOverlay($0) }
         let probe = CIImage(color: .black).cropped(to: CGRect(origin: .zero, size: naturalSize))
         editedSize = EditPipeline.cropped(EditPipeline.rotated(EditPipeline.flipped(
             EditPipeline.normalized(probe.oriented(orientation)), spec.flipHorizontal),
@@ -77,8 +107,10 @@ final class EditPipeline {
     }
 
     /// [source] 는 트랙 원본 프레임(방향 정보 적용 전). [sourceIsOriented] 가 true 면
-    /// 방향 맞춤을 건너뛴다. 결과는 원점 (0,0), 크기 [outputSize].
-    func apply(_ source: CIImage, outputSize: CGSize, sourceIsOriented: Bool = false) -> CIImage {
+    /// 방향 맞춤을 건너뛴다. [elapsedSeconds] 는 결과 영상의 처음부터 흐른 시간(움직이는
+    /// 덧그림의 장면을 고른다). 결과는 원점 (0,0), 크기 [outputSize].
+    func apply(_ source: CIImage, outputSize: CGSize, sourceIsOriented: Bool = false,
+               elapsedSeconds: Double = 0) -> CIImage {
         var image = EditPipeline.normalized(sourceIsOriented ? source : source.oriented(orientation))
         image = EditPipeline.flipped(image, spec.flipHorizontal)
         image = EditPipeline.rotated(image, spec.rotationDegrees)
@@ -92,6 +124,9 @@ final class EditPipeline {
                 scaleX: size.width / overlay.extent.width, y: size.height / overlay.extent.height))
             image = fitted.composited(over: image)
         }
+        for motion in motions {
+            image = motion.frame(at: elapsedSeconds, in: size).composited(over: image)
+        }
         let scaled = image.transformed(by: CGAffineTransform(
             scaleX: outputSize.width / max(size.width, 1), y: outputSize.height / max(size.height, 1)))
         return scaled.cropped(to: CGRect(origin: .zero, size: outputSize))
@@ -102,8 +137,10 @@ final class EditPipeline {
     func videoComposition(for asset: AVAsset, frameRate: Int?) -> AVVideoComposition {
         let size = EditPipeline.evenSize(editedSize)
         let composition = AVMutableVideoComposition(asset: asset) { request in
+            // 프리셋 경로의 자산은 보낼 구간만 담아 0 에서 시작한다.
             let edited = self.apply(request.sourceImage, outputSize: size,
-                                    sourceIsOriented: EditPipeline.compositionSourceIsOriented)
+                                    sourceIsOriented: EditPipeline.compositionSourceIsOriented,
+                                    elapsedSeconds: max(request.compositionTime.seconds, 0))
             request.finish(with: edited, context: nil)
         }
         composition.renderSize = size
@@ -193,5 +230,54 @@ final class EditPipeline {
         case (0, -1, -1, 0): return .rightMirrored
         default: return .up
         }
+    }
+}
+
+/// 되풀이해 움직이는 덧그림. 장면 그림은 처음에 한 번 읽어 둔다.
+private final class MotionOverlay {
+    private static let msPerSecond = 1000.0
+
+    private let frames: [CIImage]
+    private let durationsMs: [Int]
+    private let totalMs: Int
+    private let rect: CGRect
+
+    init?(_ spec: VideoEditMotionSpec) {
+        var loaded: [CIImage] = []
+        var durations: [Int] = []
+        for (path, duration) in zip(spec.framePaths, spec.durationsMs) {
+            guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { continue }
+            loaded.append(CIImage(cgImage: image))
+            durations.append(duration)
+        }
+        guard !loaded.isEmpty else { return nil }
+        frames = loaded
+        durationsMs = durations
+        totalMs = max(durations.reduce(0, +), 1)
+        rect = spec.rect
+    }
+
+    /// [elapsedSeconds] 에 보일 장면을 [size](자른 화면) 안의 제자리에 놓은 그림.
+    /// Core Image 는 아래가 원점이라 위 기준 자리를 뒤집어 놓는다.
+    func frame(at elapsedSeconds: Double, in size: CGSize) -> CIImage {
+        var rest = Int((elapsedSeconds * MotionOverlay.msPerSecond).rounded(.down)) % totalMs
+        if rest < 0 { rest += totalMs }
+        var index = frames.count - 1
+        for (i, duration) in durationsMs.enumerated() {
+            rest -= duration
+            if rest < 0 { index = i; break }
+        }
+        let frame = frames[index]
+        let extent = frame.extent
+        let target = CGRect(x: rect.minX * size.width,
+                            y: (1 - rect.maxY) * size.height,
+                            width: rect.width * size.width,
+                            height: rect.height * size.height)
+        return frame
+            .transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+            .transformed(by: CGAffineTransform(scaleX: target.width / max(extent.width, 1),
+                                               y: target.height / max(extent.height, 1)))
+            .transformed(by: CGAffineTransform(translationX: target.minX, y: target.minY))
     }
 }

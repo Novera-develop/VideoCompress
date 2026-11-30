@@ -13,12 +13,15 @@ import android.os.Looper
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.OverlaySettings
 import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.Crop
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
 import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.effect.SingleColorLut
+import androidx.media3.effect.StaticOverlaySettings
+import androidx.media3.effect.TextureOverlay
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
@@ -37,8 +40,78 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
+ * 영상 위에서 되풀이해 움직이는 덧그림 하나(KIT-1130-1). 장면마다 투명 PNG 한 장.
+ */
+class VideoEditMotionSpec(
+    val framePaths: List<String>,
+    /** 장면마다 머무는 시간(ms). */
+    val durationsMs: List<Int>,
+    /** 자른 화면 기준 0~1(왼쪽 위 기준). */
+    val rect: RectF,
+) {
+    companion object {
+        fun from(map: Map<*, *>): VideoEditMotionSpec? {
+            val paths = (map["framePaths"] as? List<*>)?.filterIsInstance<String>() ?: return null
+            val durations = (map["durationsMs"] as? List<*>)?.mapNotNull { (it as? Number)?.toInt() } ?: return null
+            val left = (map["left"] as? Number)?.toFloat() ?: return null
+            val top = (map["top"] as? Number)?.toFloat() ?: return null
+            val width = (map["width"] as? Number)?.toFloat() ?: return null
+            val height = (map["height"] as? Number)?.toFloat() ?: return null
+            if (paths.isEmpty() || paths.size != durations.size || width <= 0f || height <= 0f) return null
+            return VideoEditMotionSpec(paths, durations.map { max(it, 1) }, RectF(left, top, left + width, top + height))
+        }
+    }
+}
+
+/**
+ * 되풀이해 움직이는 덧그림. 장면 그림은 처음에 한 번, 놓일 크기(출력 화면 픽셀)로 읽어 둔다.
+ */
+private class MotionBitmapOverlay(
+    private val frames: List<Bitmap>,
+    private val durationsMs: List<Int>,
+    private val settings: OverlaySettings,
+) : BitmapOverlay() {
+    private val totalMs = max(durationsMs.sum(), 1)
+
+    override fun getBitmap(presentationTimeUs: Long): Bitmap {
+        var rest = ((presentationTimeUs / US_PER_MS) % totalMs).toInt()
+        if (rest < 0) rest += totalMs
+        for (i in durationsMs.indices) {
+            rest -= durationsMs[i]
+            if (rest < 0) return frames[i]
+        }
+        return frames.last()
+    }
+
+    override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings = settings
+
+    companion object {
+        private const val US_PER_MS = 1000L
+
+        /** [output] 은 출력 화면(픽셀). 장면을 하나도 못 읽으면 null. */
+        fun create(spec: VideoEditMotionSpec, output: Pair<Int, Int>): MotionBitmapOverlay? {
+            val width = max((spec.rect.width() * output.first).roundToInt(), 1)
+            val height = max((spec.rect.height() * output.second).roundToInt(), 1)
+            val frames = mutableListOf<Bitmap>()
+            val durations = mutableListOf<Int>()
+            spec.framePaths.forEachIndexed { index, path ->
+                val decoded = BitmapFactory.decodeFile(path) ?: return@forEachIndexed
+                frames += Bitmap.createScaledBitmap(decoded, width, height, true)
+                durations += spec.durationsMs[index]
+            }
+            if (frames.isEmpty()) return null
+            // 덧그림 가운데를 자리의 가운데(NDC -1~1, 위가 +)에 놓는다.
+            val settings = StaticOverlaySettings.Builder()
+                .setBackgroundFrameAnchor(spec.rect.centerX() * 2 - 1, 1 - spec.rect.centerY() * 2)
+                .build()
+            return MotionBitmapOverlay(frames, durations, settings)
+        }
+    }
+}
+
+/**
  * 앱이 넘긴 동영상 편집 값(채널 `edit` 맵). 계약은 KIT-1127-2 api.md:
- * 방향 맞춤 → 뒤집기 → 회전 → 자르기 → 색 행렬 → 덧그림 → 크기 맞춤.
+ * 방향 맞춤 → 뒤집기 → 회전 → 자르기 → 색 행렬 → 덧그림 → 움직이는 덧그림 → 크기 맞춤.
  */
 class VideoEditSpec(
     /** 시계 방향 각도. 90 배수가 아니면 회전한 그림을 덮는 상자가 자르기 기준. */
@@ -50,12 +123,14 @@ class VideoEditSpec(
     val colorMatrix: FloatArray?,
     /** 투명 PNG. 자른 화면 전체에 늘려 얹는다. */
     val overlayPath: String?,
+    /** 움직이는 덧그림들(멈춘 덧그림 위에 순서대로). */
+    val motions: List<VideoEditMotionSpec> = emptyList(),
 ) {
     val isIdentity: Boolean
         get() {
             val fullCrop = cropRect == null || cropRect == RectF(0f, 0f, 1f, 1f)
             return fullCrop && rotationDegrees % FULL_TURN == 0f && !flipHorizontal &&
-                colorMatrix == null && overlayPath == null
+                colorMatrix == null && overlayPath == null && motions.isEmpty()
         }
 
     companion object {
@@ -86,6 +161,9 @@ class VideoEditSpec(
                 cropRect = crop,
                 colorMatrix = matrix,
                 overlayPath = overlay,
+                motions = (map["motions"] as? List<*>)
+                    ?.mapNotNull { (it as? Map<*, *>)?.let(VideoEditMotionSpec::from) }
+                    ?: emptyList(),
             )
         }
     }
@@ -280,13 +358,16 @@ class MediaEditTranscoder(
         }
         spec.colorMatrix?.let { effects += SingleColorLut.createFromCube(lutCube(it)) }
         effects += Presentation.createForWidthAndHeight(output.first, output.second, Presentation.LAYOUT_SCALE_TO_FIT)
+        val overlays = mutableListOf<TextureOverlay>()
         spec.overlayPath?.let { path ->
             BitmapFactory.decodeFile(path)?.let { bitmap ->
                 // 출력 화면 크기로 맞춘 뒤 얹는다(가운데 기준, 꽉 채움).
                 val fitted = Bitmap.createScaledBitmap(bitmap, output.first, output.second, true)
-                effects += OverlayEffect(listOf(BitmapOverlay.createStaticBitmapOverlay(fitted)))
+                overlays += BitmapOverlay.createStaticBitmapOverlay(fitted)
             }
         }
+        spec.motions.forEach { motion -> MotionBitmapOverlay.create(motion, output)?.let { overlays += it } }
+        if (overlays.isNotEmpty()) effects += OverlayEffect(overlays)
         return effects
     }
 

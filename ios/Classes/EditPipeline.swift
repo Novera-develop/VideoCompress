@@ -9,6 +9,9 @@ struct VideoEditMotionSpec {
     let durationsMs: [Int]
     /// 자른 화면 기준 0~1(왼쪽 위 기준).
     let rect: CGRect
+    /// 보이는 구간(결과 영상 기준 ms, 끝은 포함하지 않음). nil 이면 처음부터·끝까지.
+    let startMs: Int?
+    let endMs: Int?
 
     init?(_ map: [String: Any]) {
         guard let paths = map["framePaths"] as? [String],
@@ -22,6 +25,8 @@ struct VideoEditMotionSpec {
         framePaths = paths
         durationsMs = durations.map { max($0, 1) }
         rect = CGRect(x: left, y: top, width: width, height: height)
+        startMs = (map["startMs"] as? NSNumber)?.intValue
+        endMs = (map["endMs"] as? NSNumber)?.intValue
     }
 }
 
@@ -125,7 +130,9 @@ final class EditPipeline {
             image = fitted.composited(over: image)
         }
         for motion in motions {
-            image = motion.frame(at: elapsedSeconds, in: size).composited(over: image)
+            if let frame = motion.frame(at: elapsedSeconds, in: size) {
+                image = frame.composited(over: image)
+            }
         }
         let scaled = image.transformed(by: CGAffineTransform(
             scaleX: outputSize.width / max(size.width, 1), y: outputSize.height / max(size.height, 1)))
@@ -241,6 +248,8 @@ private final class MotionOverlay {
     private let durationsMs: [Int]
     private let totalMs: Int
     private let rect: CGRect
+    private let startMs: Int?
+    private let endMs: Int?
 
     init?(_ spec: VideoEditMotionSpec) {
         var loaded: [CIImage] = []
@@ -256,12 +265,18 @@ private final class MotionOverlay {
         durationsMs = durations
         totalMs = max(durations.reduce(0, +), 1)
         rect = spec.rect
+        startMs = spec.startMs
+        endMs = spec.endMs
     }
 
-    /// [elapsedSeconds] 에 보일 장면을 [size](자른 화면) 안의 제자리에 놓은 그림.
+    /// [elapsedSeconds] 에 보일 장면을 [size](자른 화면) 안의 제자리에 놓은 그림. 보이는
+    /// 구간 밖이면 nil. 장면은 구간이 시작한 때부터 센다.
     /// Core Image 는 아래가 원점이라 위 기준 자리를 뒤집어 놓는다.
-    func frame(at elapsedSeconds: Double, in size: CGSize) -> CIImage {
-        var rest = Int((elapsedSeconds * MotionOverlay.msPerSecond).rounded(.down)) % totalMs
+    func frame(at elapsedSeconds: Double, in size: CGSize) -> CIImage? {
+        let elapsedMs = Int((elapsedSeconds * MotionOverlay.msPerSecond).rounded(.down))
+        if let startMs = startMs, elapsedMs < startMs { return nil }
+        if let endMs = endMs, elapsedMs >= endMs { return nil }
+        var rest = (elapsedMs - (startMs ?? 0)) % totalMs
         if rest < 0 { rest += totalMs }
         var index = frames.count - 1
         for (i, duration) in durationsMs.enumerated() {

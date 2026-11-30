@@ -48,6 +48,9 @@ class VideoEditMotionSpec(
     val durationsMs: List<Int>,
     /** 자른 화면 기준 0~1(왼쪽 위 기준). */
     val rect: RectF,
+    /** 보이는 구간(결과 영상 기준 ms, 끝은 포함하지 않음). null 이면 처음부터·끝까지. */
+    val startMs: Int? = null,
+    val endMs: Int? = null,
 ) {
     companion object {
         fun from(map: Map<*, *>): VideoEditMotionSpec? {
@@ -58,7 +61,13 @@ class VideoEditMotionSpec(
             val width = (map["width"] as? Number)?.toFloat() ?: return null
             val height = (map["height"] as? Number)?.toFloat() ?: return null
             if (paths.isEmpty() || paths.size != durations.size || width <= 0f || height <= 0f) return null
-            return VideoEditMotionSpec(paths, durations.map { max(it, 1) }, RectF(left, top, left + width, top + height))
+            return VideoEditMotionSpec(
+                paths,
+                durations.map { max(it, 1) },
+                RectF(left, top, left + width, top + height),
+                (map["startMs"] as? Number)?.toInt(),
+                (map["endMs"] as? Number)?.toInt(),
+            )
         }
     }
 }
@@ -70,11 +79,22 @@ private class MotionBitmapOverlay(
     private val frames: List<Bitmap>,
     private val durationsMs: List<Int>,
     private val settings: OverlaySettings,
+    private val hidden: OverlaySettings,
+    private val startMs: Int?,
+    private val endMs: Int?,
 ) : BitmapOverlay() {
     private val totalMs = max(durationsMs.sum(), 1)
 
+    private fun visibleAt(presentationTimeUs: Long): Boolean {
+        val elapsedMs = presentationTimeUs / US_PER_MS
+        if (startMs != null && elapsedMs < startMs) return false
+        if (endMs != null && elapsedMs >= endMs) return false
+        return true
+    }
+
     override fun getBitmap(presentationTimeUs: Long): Bitmap {
-        var rest = ((presentationTimeUs / US_PER_MS) % totalMs).toInt()
+        // 장면은 구간이 시작한 때부터 센다.
+        var rest = ((presentationTimeUs / US_PER_MS - (startMs ?: 0)) % totalMs).toInt()
         if (rest < 0) rest += totalMs
         for (i in durationsMs.indices) {
             rest -= durationsMs[i]
@@ -83,7 +103,9 @@ private class MotionBitmapOverlay(
         return frames.last()
     }
 
-    override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings = settings
+    /** 보이는 구간 밖에서는 투명하게 둔다. */
+    override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings =
+        if (visibleAt(presentationTimeUs)) settings else hidden
 
     companion object {
         private const val US_PER_MS = 1000L
@@ -101,10 +123,16 @@ private class MotionBitmapOverlay(
             }
             if (frames.isEmpty()) return null
             // 덧그림 가운데를 자리의 가운데(NDC -1~1, 위가 +)에 놓는다.
+            val anchorX = spec.rect.centerX() * 2 - 1
+            val anchorY = 1 - spec.rect.centerY() * 2
             val settings = StaticOverlaySettings.Builder()
-                .setBackgroundFrameAnchor(spec.rect.centerX() * 2 - 1, 1 - spec.rect.centerY() * 2)
+                .setBackgroundFrameAnchor(anchorX, anchorY)
                 .build()
-            return MotionBitmapOverlay(frames, durations, settings)
+            val hidden = StaticOverlaySettings.Builder()
+                .setBackgroundFrameAnchor(anchorX, anchorY)
+                .setAlphaScale(0f)
+                .build()
+            return MotionBitmapOverlay(frames, durations, settings, hidden, spec.startMs, spec.endMs)
         }
     }
 }

@@ -6,16 +6,25 @@ import 'dart:ui' show Rect;
 /// [framePaths] 는 장면마다 한 장인 투명 PNG 파일이고(크기·회전은 이미 입힌 그림),
 /// [durationsMs] 는 장면마다 머무는 시간이다. 한 바퀴가 끝나면 처음부터 되풀이한다.
 /// [rect] 는 자른 화면 기준 0~1(왼쪽 위 기준)의 자리로, 장면 그림을 그 칸에 늘려 얹는다.
+///
+/// [startMs]·[endMs] 를 주면 결과 영상의 그 구간(처음부터 흐른 시간, 끝은 포함하지 않음)
+/// 에서만 보인다. 장면이 한 장이면 그 구간 동안 멈춘 그림으로 보인다.
 class VideoEditMotion {
   const VideoEditMotion({
     required this.framePaths,
     required this.durationsMs,
     required this.rect,
+    this.startMs,
+    this.endMs,
   }) : assert(framePaths.length == durationsMs.length);
 
   final List<String> framePaths;
   final List<int> durationsMs;
   final Rect rect;
+
+  /// 보이기 시작하는 시각과 사라지는 시각(결과 영상 기준 ms). null 이면 처음부터·끝까지.
+  final int? startMs;
+  final int? endMs;
 
   Map<String, dynamic> toMap() => {
         'framePaths': framePaths,
@@ -24,6 +33,8 @@ class VideoEditMotion {
         'top': rect.top,
         'width': rect.width,
         'height': rect.height,
+        if (startMs != null) 'startMs': startMs,
+        if (endMs != null) 'endMs': endMs,
       };
 }
 

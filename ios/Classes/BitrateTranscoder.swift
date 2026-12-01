@@ -29,6 +29,15 @@ final class BitrateTranscoder {
 
     private let lock = NSLock()
     private var cancelled = false
+
+    /// 실패했을 때 그 까닭(기기 로그·Dart 오류로 넘긴다). 처음 적힌 것만 남긴다.
+    private var failure: String?
+    /// 넣은 영상 장면 수와 마지막 장면 시각(초) — 어디서 멈췄는지 알린다.
+    private var appendedFrames = 0
+    private var lastFrameSeconds = 0.0
+    /// 영상 장면을 넣다가 실패했는지. writer 가 실패 상태가 아니어도 앞부분만 담긴 영상을
+    /// 성공으로 보내지 않게 실패로 다룬다.
+    private var appendFailed = false
     private var reader: AVAssetReader?
     private var writer: AVAssetWriter?
 
@@ -62,6 +71,32 @@ final class BitrateTranscoder {
         return cancelled
     }
 
+    /// 실패 까닭(성공·취소면 nil).
+    var failureReason: String? {
+        lock.lock(); defer { lock.unlock() }
+        return failure
+    }
+
+    private func fail(_ reason: String) {
+        lock.lock()
+        if failure == nil {
+            failure = "\(reason) frames=\(appendedFrames) at=\(String(format: "%.2f", lastFrameSeconds))s"
+        }
+        lock.unlock()
+    }
+
+    private static func describe(_ error: Error?) -> String {
+        guard let error = error as NSError? else { return "nil" }
+        let underlying = (error.userInfo[NSUnderlyingErrorKey] as? NSError)
+            .map { " underlying=\($0.domain)#\($0.code)" } ?? ""
+        return "\(error.domain)#\(error.code) \(error.localizedDescription)\(underlying)"
+    }
+
+    private func statusText(_ reader: AVAssetReader, _ writer: AVAssetWriter) -> String {
+        "reader=\(reader.status.rawValue) \(BitrateTranscoder.describe(reader.error)) "
+            + "writer=\(writer.status.rawValue) \(BitrateTranscoder.describe(writer.error))"
+    }
+
     /// 취소는 플래그만 세운다. reader/writer 취소는 pump 가 모두 끝난 뒤 완료
     /// 경로에서 한 번만 한다 — append 와 cancelWriting 을 동시에 부르면 안 된다.
     func cancel() {
@@ -76,6 +111,7 @@ final class BitrateTranscoder {
         do {
             try run(progress: progress, completion: completion)
         } catch {
+            if !isCancelled { fail("setup \(error)") }
             cleanUpOutput()
             completion(false, isCancelled)
         }
@@ -154,17 +190,37 @@ final class BitrateTranscoder {
         lock.unlock()
         if cancelledBeforeStart { throw TranscodeError.cancelled }
 
-        guard reader.startReading(), writer.startWriting() else { throw TranscodeError.setup }
+        guard reader.startReading(), writer.startWriting() else {
+            fail("start \(statusText(reader, writer))")
+            throw TranscodeError.setup
+        }
         writer.startSession(atSourceTime: timeRange.start)
 
         let group = DispatchGroup()
         let durationSeconds = max(timeRange.duration.seconds, Double.leastNonzeroMagnitude)
         var lastProgressAt: CFTimeInterval = 0
         let appendVideo: (CMSampleBuffer) -> Bool
+        let appendFrame: (CMSampleBuffer) -> Bool
         if let edit = edit, let adaptor = adaptor {
-            appendVideo = { buffer in self.appendEdited(buffer, edit: edit, adaptor: adaptor, size: size) }
+            appendFrame = { buffer in self.appendEdited(buffer, edit: edit, adaptor: adaptor, size: size) }
         } else {
-            appendVideo = { buffer in videoInput.append(buffer) }
+            appendFrame = { buffer in
+                if videoInput.append(buffer) { return true }
+                self.fail("append \(BitrateTranscoder.describe(writer.error))")
+                return false
+            }
+        }
+        appendVideo = { buffer in
+            let appended = appendFrame(buffer)
+            self.lock.lock()
+            if appended {
+                self.appendedFrames += 1
+                self.lastFrameSeconds = CMSampleBufferGetPresentationTimeStamp(buffer).seconds
+            } else {
+                self.appendFailed = true
+            }
+            self.lock.unlock()
+            return appended
         }
         pump(videoOutput, into: videoInput, writer: writer, label: "video", group: group,
              append: appendVideo) { buffer in
@@ -181,7 +237,9 @@ final class BitrateTranscoder {
         }
 
         group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
-            if self.isCancelled || reader.status == .failed || writer.status == .failed {
+            if self.isCancelled || reader.status == .failed || writer.status == .failed
+                || self.didAppendFail || self.wroteNoFrame {
+                if !self.isCancelled { self.fail("pump \(self.statusText(reader, writer))") }
                 reader.cancelReading()
                 writer.cancelWriting()
                 self.cleanUpOutput()
@@ -190,7 +248,10 @@ final class BitrateTranscoder {
             }
             writer.finishWriting {
                 let succeeded = writer.status == .completed
-                if !succeeded { self.cleanUpOutput() }
+                if !succeeded {
+                    self.fail("finish \(self.statusText(reader, writer))")
+                    self.cleanUpOutput()
+                }
                 completion(succeeded, self.isCancelled)
             }
         }
@@ -257,9 +318,15 @@ final class BitrateTranscoder {
             guard !finished else { return }
             while input.isReadyForMoreMediaData {
                 if self.isCancelled { return finish() }
-                guard let buffer = output.copyNextSampleBuffer() else { return finish() }
-                onBuffer?(buffer)
-                if !append(buffer) { return finish() }
+                // 장면마다 바로 놓아준다. 한 번 깨어난 동안 여러 장면을 넣는데, 풀어 주지 않으면
+                // Core Image 가 잡은 원본 장면 버퍼가 쌓여 디코더 버퍼가 바닥나고 그 뒤 장면이
+                // 그림 없이 온다(기기에서만, BEM-1130-4 perf-1201 B).
+                let next: Bool = autoreleasepool {
+                    guard let buffer = output.copyNextSampleBuffer() else { return false }
+                    onBuffer?(buffer)
+                    return append(buffer)
+                }
+                if !next { return finish() }
             }
             // 입력이 준비되지 않은 채 깨어나도 취소·실패면 여기서 끝낸다.
             if self.isCancelled || writer.status == .failed { finish() }
@@ -269,21 +336,105 @@ final class BitrateTranscoder {
     /// 편집을 적용한 프레임을 어댑터 풀 버퍼에 그려 같은 시각으로 넣는다.
     private func appendEdited(_ buffer: CMSampleBuffer, edit: EditPipeline,
                               adaptor: AVAssetWriterInputPixelBufferAdaptor, size: CGSize) -> Bool {
-        guard let source = CMSampleBufferGetImageBuffer(buffer),
-              let pool = adaptor.pixelBufferPool else { return false }
+        guard let source = CMSampleBufferGetImageBuffer(buffer) else {
+            if CMSampleBufferGetNumSamples(buffer) > 0 && consecutiveSkips() >= BitrateTranscoder.maxConsecutiveSkips {
+                // 그림 없는 장면이 이어지면 멈춘 영상을 보내지 않고 실패로 돌린다(앱이 다시 한다).
+                fail("edit no image buffer x\(BitrateTranscoder.maxConsecutiveSkips)")
+                return false
+            }
+            // 그림 없이 오는 장면(디코더가 내놓지 못한 장면·표시하지 않는 장면)은 건너뛴다.
+            // 편집 없는 경로는 이런 장면을 writer 에 그대로 넘겨 문제가 없었다. 예전엔 여기서
+            // 압축 전체를 실패로 끝내 같은 영상이 계속 실패했다(BEM-1130-4, 기기 기록
+            // `edit no image buffer frames=177 at=2.93s`). 앞 장면이 그 시간만큼 이어진다.
+            noteSkipped(buffer)
+            return true
+        }
+        guard let pool = adaptor.pixelBufferPool else {
+            fail("edit no pixel buffer pool writer=\(BitrateTranscoder.describe(writer?.error))")
+            return false
+        }
         var target: CVPixelBuffer?
-        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &target) == kCVReturnSuccess,
-              let output = target else { return false }
+        let created = CVPixelBufferPoolCreatePixelBuffer(nil, pool, &target)
+        guard created == kCVReturnSuccess, let output = target else {
+            fail("edit pixel buffer \(created)")
+            return false
+        }
         let elapsed = CMSampleBufferGetPresentationTimeStamp(buffer).seconds - timeRange.start.seconds
         let edited = edit.apply(CIImage(cvPixelBuffer: source), outputSize: size,
                                 elapsedSeconds: max(elapsed, 0))
-        ciContext.render(edited, to: output, bounds: CGRect(origin: .zero, size: size),
-                         colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
-        return adaptor.append(output, withPresentationTime: CMSampleBufferGetPresentationTimeStamp(buffer))
+        // 그리기가 끝날 때까지 기다린다: 원본 장면 버퍼를 바로 돌려주고, 다 그려지지 않은
+        // 버퍼를 인코더에 넘기지 않는다.
+        let destination = CIRenderDestination(pixelBuffer: output)
+        destination.colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
+        do {
+            try ciContext.startTask(toRender: edited, from: CGRect(origin: .zero, size: size),
+                                    to: destination, at: .zero).waitUntilCompleted()
+        } catch {
+            fail("edit render \(BitrateTranscoder.describe(error))")
+            return false
+        }
+        if adaptor.append(output, withPresentationTime: CMSampleBufferGetPresentationTimeStamp(buffer)) {
+            lock.lock()
+            skippedInRow = 0
+            lock.unlock()
+            return true
+        }
+        fail("edit append \(BitrateTranscoder.describe(writer?.error))")
+        return false
     }
 
+    /// 그림 없이 와서 건너뛴 장면 수(처음 하나는 기기 로그에 모양을 남긴다).
+    private var skippedFrames = 0
+
+    var skippedFrameCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return skippedFrames
+    }
+
+    /// 마지막으로 그림 있는 장면을 넣은 뒤 이어서 건너뛴 장면 수.
+    private var skippedInRow = 0
+    private static let maxConsecutiveSkips = 30
+
+    private func consecutiveSkips() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return skippedInRow
+    }
+
+    private func noteSkipped(_ buffer: CMSampleBuffer) {
+        lock.lock()
+        skippedFrames += 1
+        skippedInRow += 1
+        let first = skippedFrames == 1
+        lock.unlock()
+        guard first else { return }
+        NSLog("[VideoCompress] skipped frame without image buffer pts=%.3f samples=%d ready=%d attachments=%@",
+              CMSampleBufferGetPresentationTimeStamp(buffer).seconds,
+              CMSampleBufferGetNumSamples(buffer),
+              CMSampleBufferDataIsReady(buffer) ? 1 : 0,
+              String(describing: CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false)))
+    }
+
+    private var didAppendFail: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return appendFailed
+    }
+
+    /// 넣은 장면이 하나도 없는지(모두 그림 없이 왔다).
+    private var wroteNoFrame: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return appendedFrames <= skippedFrames
+    }
+
+    /// 결과 파일과, 쓰다 만 임시 파일(`<이름>.sb-…`)까지 지운다.
     private func cleanUpOutput() {
-        try? FileManager.default.removeItem(at: outputURL)
+        let manager = FileManager.default
+        try? manager.removeItem(at: outputURL)
+        let directory = outputURL.deletingLastPathComponent()
+        let prefix = outputURL.lastPathComponent
+        let names = (try? manager.contentsOfDirectory(atPath: directory.path)) ?? []
+        for name in names where name.hasPrefix(prefix) {
+            try? manager.removeItem(at: directory.appendingPathComponent(name))
+        }
     }
 
     private enum TranscodeError: Error {

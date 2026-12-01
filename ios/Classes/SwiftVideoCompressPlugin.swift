@@ -179,9 +179,8 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         
         let sourceVideoAsset = avController.getVideoAsset(sourceVideoUrl)
         guard let sourceVideoTrack = avController.getTrack(sourceVideoAsset) else {
-            // track을 가져올 수 없는 경우 (ProRes, Log 등 최신 포맷) → nil 반환
-            result(nil)
-            return
+            // track을 가져올 수 없는 경우 (ProRes, Log 등 최신 포맷, 트랙 읽기 10초 초과)
+            return fail(result, "no video track (unsupported or load timeout)")
         }
 
         let uuid = NSUUID()
@@ -232,6 +231,11 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         
         exporter.exportAsynchronously(completionHandler: {
             timer.invalidate()
+            if !self.stopCommand && exporter.status != .completed {
+                Utility.deleteFile(compressionUrl.absoluteString)
+                return self.fail(result, "preset status=\(exporter.status.rawValue) "
+                                 + "\(exporter.error.map { "\(($0 as NSError).domain)#\(($0 as NSError).code) \($0.localizedDescription)" } ?? "nil")")
+            }
             if(self.stopCommand) {
                 self.stopCommand = false
                 var json = self.getMediaInfoJson(path)
@@ -289,16 +293,29 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
                         json["isCancel"] = true
                         return result(Utility.keyValueToJson(json))
                     }
-                    guard succeeded else { return result(nil) }
+                    guard succeeded else {
+                        return self.fail(result, "bitrate \(transcoder.failureReason ?? "unknown")")
+                    }
+                    if transcoder.skippedFrameCount > 0 {
+                        NSLog("[VideoCompress] compressed with %d frames without image buffer skipped",
+                              transcoder.skippedFrameCount)
+                    }
                     if deleteOrigin {
                         try? FileManager.default.removeItem(atPath: path)
                     }
                     var json = self.getMediaInfoJson(Utility.excludeEncoding(outputUrl.path))
                     json["isCancel"] = false
+                    json["skippedFrames"] = transcoder.skippedFrameCount
                     result(Utility.keyValueToJson(json))
                 }
             })
         }
+    }
+
+    /// 압축 실패: 까닭을 기기 로그에 남기고 Dart 에는 오류로 넘긴다(Dart 는 null 로 받는다).
+    private func fail(_ result: FlutterResult, _ reason: String) {
+        NSLog("[VideoCompress] compress failed: %@", reason)
+        result(FlutterError(code: "compress_failed", message: reason, details: nil))
     }
 
     private func cancelCompression(_ result: FlutterResult) {

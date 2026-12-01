@@ -8,7 +8,12 @@ import 'package:flutter/services.dart';
 import 'package:video_compress/src/progress_callback/compress_mixin.dart';
 import 'package:video_compress/video_compress.dart';
 
-abstract class IVideoCompress extends CompressMixin {}
+abstract class IVideoCompress extends CompressMixin {
+  /// 마지막 [Compress.compressVideo] 가 결과 없이(null) 끝난 까닭. 성공하면 null.
+  /// 네이티브는 실패 까닭을 오류로 넘기고(iOS `compress_failed`), Dart 는 지금처럼 null 을
+  /// 돌려주므로 앱은 이 값으로 기록한다.
+  String? lastCompressError;
+}
 
 class _VideoCompressImpl extends IVideoCompress {
   _VideoCompressImpl._() {
@@ -41,6 +46,9 @@ extension Compress on IVideoCompress {
           ? await channel.invokeMethod(name, params)
           : await channel.invokeMethod(name);
     } on PlatformException catch (e) {
+      if (name == 'compressVideo') {
+        lastCompressError = '${e.code}: ${e.message}';
+      }
       debugPrint('''Error from VideoCompress: 
       Method: $name
       $e''');
@@ -136,6 +144,7 @@ extension Compress on IVideoCompress {
     int? maxShortSide,
     VideoEdit? edit,
   }) async {
+    lastCompressError = null;
     try {
       if (isCompressing) {
         throw StateError('''VideoCompress Error: 
@@ -170,9 +179,11 @@ extension Compress on IVideoCompress {
         final jsonMap = json.decode(jsonStr);
         return MediaInfo.fromJson(jsonMap);
       } else {
+        lastCompressError ??= 'no result';
         return null;
       }
     } catch (e) {
+      lastCompressError ??= '$e';
       return null;
     }
   }

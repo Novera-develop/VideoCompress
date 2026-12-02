@@ -4,6 +4,7 @@ import AVFoundation
 public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
     private let channelName = "video_compress"
     private var exporter: AVAssetExportSession? = nil
+    private var bitrateTranscoder: BitrateTranscoder? = nil
     private var stopCommand = false
     private let channel: FlutterMethodChannel
     private let avController = AvController()
@@ -42,8 +43,11 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
             let duration = args!["duration"] as? Double
             let includeAudio = args!["includeAudio"] as? Bool
             let frameRate = args!["frameRate"] as? Int
+            let targetBitrate = args!["targetBitrate"] as? Int
+            let maxShortSide = args!["maxShortSide"] as? Int
+            let edit = VideoEditSpec(args!["edit"] as? [String: Any])
             compressVideo(path, quality, deleteOrigin, startTime, duration, includeAudio,
-                          frameRate, result)
+                          frameRate, targetBitrate, maxShortSide, edit, result)
         case "cancelCompression":
             cancelCompression(result)
         case "deleteAllCache":
@@ -74,9 +78,13 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         return thumbnail.jpegData(compressionQuality: compressionQuality)
     }
     
-    private func getByteThumbnail(_ path: String,_ quality: NSNumber,_ position: NSNumber,_ result: FlutterResult) {
-        if let bitmap = getBitMap(path,quality,position,result) {
-            result(bitmap)
+    private func getByteThumbnail(_ path: String,_ quality: NSNumber,_ position: NSNumber,_ result: @escaping FlutterResult) {
+        // 백그라운드에서 처리하고 항상 result()를 호출 (nil 포함)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let bitmap = self.getBitMap(path, quality, position, result)
+            DispatchQueue.main.async {
+                result(bitmap)  // nil이어도 반드시 호출
+            }
         }
     }
     
@@ -161,46 +169,46 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         }
     }
     
-    private func getComposition(_ isIncludeAudio: Bool,_ timeRange: CMTimeRange, _ sourceVideoTrack: AVAssetTrack)->AVAsset {
-        let composition = AVMutableComposition()
-        if !isIncludeAudio {
-            let compressionVideoTrack = composition.addMutableTrack(withMediaType: AVMediaType.video, preferredTrackID: kCMPersistentTrackID_Invalid)
-            compressionVideoTrack!.preferredTransform = sourceVideoTrack.preferredTransform
-            try? compressionVideoTrack!.insertTimeRange(timeRange, of: sourceVideoTrack, at: CMTime.zero)
-        } else {
-            return sourceVideoTrack.asset!
-        }
-        
-        return composition    
-    }
-    
     private func compressVideo(_ path: String,_ quality: NSNumber,_ deleteOrigin: Bool,_ startTime: Double?,
                                _ duration: Double?,_ includeAudio: Bool?,_ frameRate: Int?,
+                               _ targetBitrate: Int?,_ maxShortSide: Int?,
+                               _ edit: VideoEditSpec?,
                                _ result: @escaping FlutterResult) {
         let sourceVideoUrl = Utility.getPathUrl(path)
         let sourceVideoType = "mp4"
         
         let sourceVideoAsset = avController.getVideoAsset(sourceVideoUrl)
-        let sourceVideoTrack = avController.getTrack(sourceVideoAsset)
+        guard let sourceVideoTrack = avController.getTrack(sourceVideoAsset) else {
+            // track을 가져올 수 없는 경우 (ProRes, Log 등 최신 포맷, 트랙 읽기 10초 초과)
+            return fail(result, "no video track (unsupported or load timeout)")
+        }
 
         let uuid = NSUUID()
         let compressionUrl =
         Utility.getPathUrl("\(Utility.basePath())/\(Utility.getFileName(path))\(uuid.uuidString).\(sourceVideoType)")
 
-        let timescale = sourceVideoAsset.duration.timescale
-        let minStartTime = Double(startTime ?? 0)
-        
-        let videoDuration = sourceVideoAsset.duration.seconds
-        let minDuration = Double(duration ?? videoDuration)
-        let maxDurationTime = minStartTime + minDuration < videoDuration ? minDuration : videoDuration
-        
-        let cmStartTime = CMTimeMakeWithSeconds(minStartTime, preferredTimescale: timescale)
-        let cmDurationTime = CMTimeMakeWithSeconds(maxDurationTime, preferredTimescale: timescale)
-        let timeRange: CMTimeRange = CMTimeRangeMake(start: cmStartTime, duration: cmDurationTime)
+        // 시작·길이를 원본 길이 안으로 맞춘 구간(비트레이트·프리셋 경로 공통).
+        let timeRange = PresetComposition.timeRange(asset: sourceVideoAsset,
+                                                    startTime: startTime, duration: duration)
         
         let isIncludeAudio = includeAudio != nil ? includeAudio! : true
-        
-        let session = getComposition(isIncludeAudio, timeRange, sourceVideoTrack!)
+        // 편집(자르기·회전·색·덧그림). 아무것도 안 바꾸면 지금 경로 그대로.
+        let pipeline: EditPipeline? = edit.flatMap { spec in
+            spec.isIdentity ? nil : EditPipeline(spec: spec, naturalSize: sourceVideoTrack.naturalSize,
+                                                 preferredTransform: sourceVideoTrack.preferredTransform)
+        }
+
+        if let targetBitrate = targetBitrate, BitrateTranscoder.supports(sourceVideoTrack) {
+            compressWithBitrate(path, sourceVideoAsset, sourceVideoTrack, compressionUrl, targetBitrate,
+                                maxShortSide ?? SwiftVideoCompressPlugin.defaultMaxShortSide,
+                                timeRange, isIncludeAudio, pipeline, deleteOrigin, result)
+            return
+        }
+
+        // 프리셋 경로(HDR 등): 구간·소리를 자산에 담는다. exporter.timeRange 는 다시 주지 않는다
+        // (예전엔 소리 있으면 구간 무시, 소리 없으면 시작을 두 번 적용).
+        let session = PresetComposition.make(asset: sourceVideoAsset, videoTrack: sourceVideoTrack,
+                                             timeRange: timeRange, includeAudio: isIncludeAudio)
         
         let exporter = AVAssetExportSession(asset: session, presetName: getExportPreset(quality))!
         
@@ -208,14 +216,12 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         exporter.outputFileType = AVFileType.mp4
         exporter.shouldOptimizeForNetworkUse = true
         
-        if frameRate != nil {
-            let videoComposition = AVMutableVideoComposition(propertiesOf: sourceVideoAsset)
+        if let pipeline = pipeline {
+            exporter.videoComposition = pipeline.videoComposition(for: session, frameRate: frameRate)
+        } else if frameRate != nil {
+            let videoComposition = AVMutableVideoComposition(propertiesOf: session)
             videoComposition.frameDuration = CMTimeMake(value: 1, timescale: Int32(frameRate!))
             exporter.videoComposition = videoComposition
-        }
-        
-        if !isIncludeAudio {
-            exporter.timeRange = timeRange
         }
         
         Utility.deleteFile(compressionUrl.absoluteString)
@@ -225,6 +231,11 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         
         exporter.exportAsynchronously(completionHandler: {
             timer.invalidate()
+            if !self.stopCommand && exporter.status != .completed {
+                Utility.deleteFile(compressionUrl.absoluteString)
+                return self.fail(result, "preset status=\(exporter.status.rawValue) "
+                                 + "\(exporter.error.map { "\(($0 as NSError).domain)#\(($0 as NSError).code) \($0.localizedDescription)" } ?? "nil")")
+            }
             if(self.stopCommand) {
                 self.stopCommand = false
                 var json = self.getMediaInfoJson(path)
@@ -253,9 +264,64 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         self.exporter = exporter
     }
     
+    private static let defaultMaxShortSide = 720
+
+    /// 목표 비트레이트 재인코딩. 결과·취소 JSON 형식은 프리셋 경로와 같다.
+    private func compressWithBitrate(_ path: String,_ asset: AVAsset,_ track: AVAssetTrack,
+                                     _ outputUrl: URL,_ bitrate: Int,_ maxShortSide: Int,
+                                     _ timeRange: CMTimeRange,_ includeAudio: Bool,
+                                     _ edit: EditPipeline?,
+                                     _ deleteOrigin: Bool,_ result: @escaping FlutterResult) {
+        Utility.deleteFile(outputUrl.absoluteString)
+        let transcoder = BitrateTranscoder(asset: asset, videoTrack: track, outputURL: outputUrl,
+                                           bitrate: bitrate, maxShortSide: maxShortSide,
+                                           timeRange: timeRange, includeAudio: includeAudio, edit: edit)
+        bitrateTranscoder = transcoder
+        DispatchQueue.global(qos: .userInitiated).async {
+            transcoder.start(progress: { progress in
+                DispatchQueue.main.async {
+                    if !self.stopCommand {
+                        self.channel.invokeMethod("updateProgress", arguments: "\(progress)")
+                    }
+                }
+            }, completion: { succeeded, cancelled in
+                DispatchQueue.main.async {
+                    self.bitrateTranscoder = nil
+                    if cancelled || self.stopCommand {
+                        self.stopCommand = false
+                        var json = self.getMediaInfoJson(path)
+                        json["isCancel"] = true
+                        return result(Utility.keyValueToJson(json))
+                    }
+                    guard succeeded else {
+                        return self.fail(result, "bitrate \(transcoder.failureReason ?? "unknown")")
+                    }
+                    if transcoder.skippedFrameCount > 0 {
+                        NSLog("[VideoCompress] compressed with %d frames without image buffer skipped",
+                              transcoder.skippedFrameCount)
+                    }
+                    if deleteOrigin {
+                        try? FileManager.default.removeItem(atPath: path)
+                    }
+                    var json = self.getMediaInfoJson(Utility.excludeEncoding(outputUrl.path))
+                    json["isCancel"] = false
+                    json["skippedFrames"] = transcoder.skippedFrameCount
+                    result(Utility.keyValueToJson(json))
+                }
+            })
+        }
+    }
+
+    /// 압축 실패: 까닭을 기기 로그에 남기고 Dart 에는 오류로 넘긴다(Dart 는 null 로 받는다).
+    private func fail(_ result: FlutterResult, _ reason: String) {
+        NSLog("[VideoCompress] compress failed: %@", reason)
+        result(FlutterError(code: "compress_failed", message: reason, details: nil))
+    }
+
     private func cancelCompression(_ result: FlutterResult) {
         stopCommand = true
         exporter?.cancelExport()
+        bitrateTranscoder?.cancel()
         result("")
     }
     

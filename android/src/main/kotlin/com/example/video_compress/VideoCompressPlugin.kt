@@ -5,6 +5,7 @@ import android.net.Uri
 import android.util.Log
 import com.otaliastudios.transcoder.Transcoder
 import com.otaliastudios.transcoder.TranscoderListener
+import com.otaliastudios.transcoder.resize.AtMostResizer
 import com.otaliastudios.transcoder.source.TrimDataSource
 import com.otaliastudios.transcoder.source.UriDataSource
 import com.otaliastudios.transcoder.strategy.DefaultAudioStrategy
@@ -17,7 +18,6 @@ import com.otaliastudios.transcoder.internal.utils.Logger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
-import io.flutter.plugin.common.PluginRegistry.Registrar
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
@@ -34,6 +34,9 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
     private val TAG = "VideoCompressPlugin"
     private val LOG = Logger(TAG)
     private var transcodeFuture:Future<Void>? = null
+    // 편집이 있을 때 쓰는 Media3 경로와 그 결과 콜백(취소 때 null 로 답한다).
+    private var editTranscoder: MediaEditTranscoder? = null
+    private var editResult: MethodChannel.Result? = null
     var channelName = "video_compress"
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -73,6 +76,10 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
             }
             "cancelCompression" -> {
                 transcodeFuture?.cancel(true)
+                editTranscoder?.cancel()
+                editTranscoder = null
+                editResult?.success(null)
+                editResult = null
                 result.success(false);
             }
             "compressVideo" -> {
@@ -83,10 +90,19 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
                 val duration = call.argument<Int>("duration")
                 val includeAudio = call.argument<Boolean>("includeAudio") ?: true
                 val frameRate = if (call.argument<Int>("frameRate")==null) 30 else call.argument<Int>("frameRate")
+                val targetBitrate = call.argument<Int>("targetBitrate")
+                val maxShortSide = call.argument<Int>("maxShortSide")
+                val edit = VideoEditSpec.from(call.argument<Map<*, *>>("edit"))
 
                 val tempDir: String = context.getExternalFilesDir("video_compress")!!.absolutePath
                 val out = SimpleDateFormat("yyyy-MM-dd hh-mm-ss").format(Date())
                 val destPath: String = tempDir + File.separator + "VID_" + out + path.hashCode() + ".mp4"
+
+                if (edit != null && !edit.isIdentity) {
+                    startEditTranscode(context, channel, result, path, destPath, edit, startTime, duration,
+                        includeAudio, targetBitrate, maxShortSide ?: DEFAULT_MAX_SHORT_SIDE, deleteOrigin)
+                    return
+                }
 
                 var videoTrackStrategy: TrackStrategy = DefaultVideoStrategy.atMost(340).build();
                 val audioTrackStrategy: TrackStrategy
@@ -126,14 +142,28 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
                     }                    
                 }
 
+                if (targetBitrate != null) {
+                    // 프리셋 대신 평균 비트레이트를 지정한다. 짧은 변 maxShortSide,
+                    // 긴 변은 그 16:9 비율 이하(원본보다 키우지 않음).
+                    val minor = maxShortSide ?: DEFAULT_MAX_SHORT_SIDE
+                    val major = minor * WIDE_MAJOR / WIDE_MINOR
+                    videoTrackStrategy = DefaultVideoStrategy.Builder()
+                        .addResizer(AtMostResizer(minor, major))
+                        .bitRate(targetBitrate.toLong())
+                        .frameRate(frameRate!!) // will be capped to the input frameRate
+                        .keyFrameInterval(TARGET_KEY_FRAME_INTERVAL)
+                        .build()
+                }
+
                 audioTrackStrategy = if (includeAudio) {
                     val sampleRate = DefaultAudioStrategy.SAMPLE_RATE_AS_INPUT
                     val channels = DefaultAudioStrategy.CHANNELS_AS_INPUT
 
-                    DefaultAudioStrategy.builder()
+                    val audioBuilder = DefaultAudioStrategy.builder()
                         .channels(channels)
                         .sampleRate(sampleRate)
-                        .build()
+                    if (targetBitrate != null) audioBuilder.bitRate(TARGET_AUDIO_BITRATE)
+                    audioBuilder.build()
                 } else {
                     RemoveTrackStrategy()
                 }
@@ -179,6 +209,49 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
         }
     }
 
+    /** 편집(자르기·회전·색·덧그림)이 있으면 Media3 로 굽는다. 결과 JSON 은 기존 경로와 같다. */
+    private fun startEditTranscode(
+        context: Context, channel: MethodChannel, result: MethodChannel.Result,
+        path: String, destPath: String, edit: VideoEditSpec, startTime: Int?, duration: Int?,
+        includeAudio: Boolean, targetBitrate: Int?, maxShortSide: Int, deleteOrigin: Boolean,
+    ) {
+        editResult = result
+        val transcoder = MediaEditTranscoder(
+            context, path, destPath, edit, startTime, duration, includeAudio, targetBitrate, maxShortSide,
+            object : MediaEditTranscoder.Listener {
+                override fun onProgress(percent: Double) {
+                    channel.invokeMethod("updateProgress", percent)
+                }
+
+                override fun onCompleted() {
+                    channel.invokeMethod("updateProgress", 100.00)
+                    val json = Utility(channelName).getMediaInfoJson(context, destPath)
+                    json.put("isCancel", false)
+                    editResult?.success(json.toString())
+                    editResult = null
+                    editTranscoder = null
+                    if (deleteOrigin) File(path).delete()
+                }
+
+                override fun onFailed(error: Throwable) {
+                    Log.e(TAG, "edit transcode failed", error)
+                    editResult?.success(null)
+                    editResult = null
+                    editTranscoder = null
+                }
+            },
+        )
+        editTranscoder = transcoder
+        try {
+            transcoder.start()
+        } catch (error: Exception) {
+            Log.e(TAG, "edit transcode start failed", error)
+            editResult?.success(null)
+            editResult = null
+            editTranscoder = null
+        }
+    }
+
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         init(binding.applicationContext, binding.binaryMessenger)
     }
@@ -198,12 +271,11 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
 
     companion object {
         private const val TAG = "video_compress"
-
-        @JvmStatic
-        fun registerWith(registrar: Registrar) {
-            val instance = VideoCompressPlugin()
-            instance.init(registrar.context(), registrar.messenger())
-        }
+        private const val DEFAULT_MAX_SHORT_SIDE = 720
+        private const val WIDE_MAJOR = 16
+        private const val WIDE_MINOR = 9
+        private const val TARGET_KEY_FRAME_INTERVAL = 2f
+        private const val TARGET_AUDIO_BITRATE = 128_000L
     }
 
 }

@@ -8,7 +8,12 @@ import 'package:flutter/services.dart';
 import 'package:video_compress/src/progress_callback/compress_mixin.dart';
 import 'package:video_compress/video_compress.dart';
 
-abstract class IVideoCompress extends CompressMixin {}
+abstract class IVideoCompress extends CompressMixin {
+  /// 마지막 [Compress.compressVideo] 가 결과 없이(null) 끝난 까닭. 성공하면 null.
+  /// 네이티브는 실패 까닭을 오류로 넘기고(iOS `compress_failed`), Dart 는 지금처럼 null 을
+  /// 돌려주므로 앱은 이 값으로 기록한다.
+  String? lastCompressError;
+}
 
 class _VideoCompressImpl extends IVideoCompress {
   _VideoCompressImpl._() {
@@ -41,6 +46,9 @@ extension Compress on IVideoCompress {
           ? await channel.invokeMethod(name, params)
           : await channel.invokeMethod(name);
     } on PlatformException catch (e) {
+      if (name == 'compressVideo') {
+        lastCompressError = '${e.code}: ${e.message}';
+      }
       debugPrint('''Error from VideoCompress: 
       Method: $name
       $e''');
@@ -112,6 +120,10 @@ extension Compress on IVideoCompress {
   /// determine whether to delete his source file by [deleteOrigin]
   /// optional parameters [startTime] [duration] [includeAudio] [frameRate]
   ///
+  /// [targetBitrate](bps)를 주면 [quality] 프리셋 대신 평균 비트레이트를 지정해
+  /// H.264 로 인코딩한다. 이때 짧은 변은 [maxShortSide], 긴 변은 그 16:9 비율
+  /// 이하로 줄인다(원본보다 키우지 않는다).
+  ///
   /// ## example
   /// ```dart
   /// final info = await _flutterVideoCompress.compressVideo(
@@ -128,37 +140,50 @@ extension Compress on IVideoCompress {
     int? duration,
     bool? includeAudio,
     int frameRate = 30,
+    int? targetBitrate,
+    int? maxShortSide,
+    VideoEdit? edit,
   }) async {
-    if (isCompressing) {
-      throw StateError('''VideoCompress Error: 
+    lastCompressError = null;
+    try {
+      if (isCompressing) {
+        throw StateError('''VideoCompress Error: 
       Method: compressVideo
       Already have a compression process, you need to wait for the process to finish or stop it''');
-    }
+      }
 
-    if (compressProgress$.notSubscribed) {
-      debugPrint('''VideoCompress: You can try to subscribe to the 
+      if (compressProgress$.notSubscribed) {
+        debugPrint('''VideoCompress: You can try to subscribe to the 
       compressProgress\$ stream to know the compressing state.''');
-    }
+      }
 
-    // ignore: invalid_use_of_protected_member
-    setProcessingStatus(true);
-    final jsonStr = await _invoke<String>('compressVideo', {
-      'path': path,
-      'quality': quality.index,
-      'deleteOrigin': deleteOrigin,
-      'startTime': startTime,
-      'duration': duration,
-      'includeAudio': includeAudio,
-      'frameRate': frameRate,
-    });
+      // ignore: invalid_use_of_protected_member
+      setProcessingStatus(true);
+      final jsonStr = await _invoke<String>('compressVideo', {
+        'path': path,
+        'quality': quality.index,
+        'deleteOrigin': deleteOrigin,
+        'startTime': startTime,
+        'duration': duration,
+        'includeAudio': includeAudio,
+        'frameRate': frameRate,
+        'targetBitrate': targetBitrate,
+        'maxShortSide': maxShortSide,
+        if (edit != null) 'edit': edit.toMap(),
+      });
 
-    // ignore: invalid_use_of_protected_member
-    setProcessingStatus(false);
+      // ignore: invalid_use_of_protected_member
+      setProcessingStatus(false);
 
-    if (jsonStr != null) {
-      final jsonMap = json.decode(jsonStr);
-      return MediaInfo.fromJson(jsonMap);
-    } else {
+      if (jsonStr != null) {
+        final jsonMap = json.decode(jsonStr);
+        return MediaInfo.fromJson(jsonMap);
+      } else {
+        lastCompressError ??= 'no result';
+        return null;
+      }
+    } catch (e) {
+      lastCompressError ??= '$e';
       return null;
     }
   }

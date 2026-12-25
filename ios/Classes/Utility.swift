@@ -44,6 +44,18 @@ class Utility: NSObject {
         return jsonString! as String
     }
     
+    /// 압축 결과 파일과, 쓰다 만 임시 파일(`<이름>.sb-…`)까지 지운다.
+    static func removeOutput(_ url: URL) {
+        let manager = FileManager.default
+        try? manager.removeItem(at: url)
+        let directory = url.deletingLastPathComponent()
+        let prefix = url.lastPathComponent
+        let names = (try? manager.contentsOfDirectory(atPath: directory.path)) ?? []
+        for name in names where name.hasPrefix(prefix) {
+            try? manager.removeItem(at: directory.appendingPathComponent(name))
+        }
+    }
+
     static func deleteFile(_ path: String, clear: Bool = false) {
         let url = getPathUrl(path)
         if fileManager.fileExists(atPath: url.absoluteString) {

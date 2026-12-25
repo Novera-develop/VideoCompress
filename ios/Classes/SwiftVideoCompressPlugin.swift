@@ -232,12 +232,14 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         exporter.exportAsynchronously(completionHandler: {
             timer.invalidate()
             if !self.stopCommand && exporter.status != .completed {
-                Utility.deleteFile(compressionUrl.absoluteString)
+                Utility.removeOutput(compressionUrl)
                 return self.fail(result, "preset status=\(exporter.status.rawValue) "
                                  + "\(exporter.error.map { "\(($0 as NSError).domain)#\(($0 as NSError).code) \($0.localizedDescription)" } ?? "nil")")
             }
             if(self.stopCommand) {
                 self.stopCommand = false
+                // 끝난 뒤에 취소가 들어왔어도 결과는 넘기지 않으므로 지운다.
+                Utility.removeOutput(compressionUrl)
                 var json = self.getMediaInfoJson(path)
                 json["isCancel"] = true
                 let jsonString = Utility.keyValueToJson(json)
@@ -289,6 +291,8 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
                     self.bitrateTranscoder = nil
                     if cancelled || self.stopCommand {
                         self.stopCommand = false
+                        // 마무리 중에 취소하면 완성된 결과가 남는다 — 넘기지 않으므로 지운다.
+                        Utility.removeOutput(outputUrl)
                         var json = self.getMediaInfoJson(path)
                         json["isCancel"] = true
                         return result(Utility.keyValueToJson(json))

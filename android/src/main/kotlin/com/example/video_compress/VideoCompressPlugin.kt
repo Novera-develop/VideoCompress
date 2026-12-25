@@ -195,10 +195,13 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
                             }
 
                             override fun onTranscodeCanceled() {
+                                // 쓰다 만 결과를 지운 뒤에 답한다(답을 받으면 다음 압축이 시작된다).
+                                File(destPath).delete()
                                 result.success(null)
                             }
 
                             override fun onTranscodeFailed(exception: Throwable) {
+                                File(destPath).delete()
                                 result.success(null)
                             }
                         }).transcode()
@@ -235,6 +238,7 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
 
                 override fun onFailed(error: Throwable) {
                     Log.e(TAG, "edit transcode failed", error)
+                    File(destPath).delete()
                     editResult?.success(null)
                     editResult = null
                     editTranscoder = null
@@ -246,6 +250,7 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
             transcoder.start()
         } catch (error: Exception) {
             Log.e(TAG, "edit transcode start failed", error)
+            File(destPath).delete()
             editResult?.success(null)
             editResult = null
             editTranscoder = null

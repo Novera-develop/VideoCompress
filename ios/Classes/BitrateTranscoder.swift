@@ -425,16 +425,8 @@ final class BitrateTranscoder {
         return appendedFrames <= skippedFrames
     }
 
-    /// 결과 파일과, 쓰다 만 임시 파일(`<이름>.sb-…`)까지 지운다.
     private func cleanUpOutput() {
-        let manager = FileManager.default
-        try? manager.removeItem(at: outputURL)
-        let directory = outputURL.deletingLastPathComponent()
-        let prefix = outputURL.lastPathComponent
-        let names = (try? manager.contentsOfDirectory(atPath: directory.path)) ?? []
-        for name in names where name.hasPrefix(prefix) {
-            try? manager.removeItem(at: directory.appendingPathComponent(name))
-        }
+        Utility.removeOutput(outputURL)
     }
 
     private enum TranscodeError: Error {

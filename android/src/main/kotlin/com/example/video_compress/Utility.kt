@@ -2,11 +2,15 @@ package com.example.video_compress
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import org.json.JSONObject
 import java.io.File
+import java.io.FileDescriptor
+import kotlin.math.roundToLong
 
 class Utility(private val channelName: String) {
 
@@ -32,10 +36,15 @@ class Utility(private val channelName: String) {
 
     fun getMediaInfoJson(context: Context, path: String): JSONObject {
         val file = File(path)
-        val retriever = MediaMetadataRetriever()
+        return checkNotNull(context.contentResolver.openFileDescriptor(Uri.fromFile(file), READ_ONLY)).use {
+            readMediaInfo(file, path, it.fileDescriptor)
+        }
+    }
 
+    private fun readMediaInfo(file: File, path: String, descriptor: FileDescriptor): JSONObject {
+        val retriever = MediaMetadataRetriever()
         try {
-            retriever.setDataSource(context, Uri.fromFile(file))
+            retriever.setDataSource(descriptor)
 
             val durationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
             val title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE) ?: ""
@@ -67,6 +76,14 @@ class Utility(private val channelName: String) {
             json.put("height", height)
             json.put("duration", duration)
             json.put("filesize", filesize)
+            json.put(BITRATE, averageBitrate(filesize, duration))
+            val codecs = try {
+                readCodecs(descriptor)
+            } catch (_: Exception) {
+                null
+            }
+            json.put(VIDEO_CODEC, codecs?.first)
+            json.put(AUDIO_CODEC, codecs?.second)
             if (ori != null) {
                 json.put("orientation", ori)
             }
@@ -74,6 +91,18 @@ class Utility(private val channelName: String) {
             return json
         } finally {
             retriever.release()
+        }
+    }
+
+    private fun readCodecs(descriptor: FileDescriptor): Pair<String?, String?>? {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(descriptor)
+            return trackCodecs(List(extractor.trackCount) {
+                extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)
+            })
+        } finally {
+            extractor.release()
         }
     }
 
@@ -112,6 +141,26 @@ class Utility(private val channelName: String) {
     fun deleteAllCache(context: Context) = context.getExternalFilesDir(channelName)?.deleteRecursively()
 
     companion object {
+        private const val READ_ONLY = "r"
+        private const val VIDEO_CODEC = "videoCodec"
+        private const val AUDIO_CODEC = "audioCodec"
+        private const val BITRATE = "bitrate"
+        private const val VIDEO_PREFIX = "video/"
+        private const val AUDIO_PREFIX = "audio/"
+        private const val BITS_PER_BYTE_MS = 8_000.0
+
+        internal fun averageBitrate(bytes: Long, durationMs: Long): Long? =
+            if (bytes > 0 && durationMs > 0) (bytes * BITS_PER_BYTE_MS / durationMs).roundToLong() else null
+
+        internal fun trackCodecs(types: List<String?>): Pair<String?, String?>? {
+            if (types.any { it.isNullOrBlank() }) return null
+            val distinct = types.filterNotNull().distinct()
+            val video = distinct.filter { it.startsWith(VIDEO_PREFIX) }.singleOrNull()
+            val audio = distinct.filter { it.startsWith(AUDIO_PREFIX) }
+            if (audio.isNotEmpty() && audio.singleOrNull() == null) return null
+            return video to audio.singleOrNull()
+        }
+
         private const val THUMBNAIL_LIMIT = 512
     }
 }

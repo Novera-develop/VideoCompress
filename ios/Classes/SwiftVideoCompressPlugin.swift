@@ -100,18 +100,48 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         }
     }
     
+    private static let videoCodecKey = "videoCodec"
+    private static let audioCodecKey = "audioCodec"
+    private static let bitrateKey = "bitrate"
+    private static let bitsPerByte = 8.0
+
+    private static func codec(_ tracks: [AVAssetTrack]) -> String? {
+        var subtype: FourCharCode?
+        for track in tracks {
+            guard let formats = track.formatDescriptions as? [CMFormatDescription],
+                  !formats.isEmpty else { return nil }
+            for format in formats {
+                let value = CMFormatDescriptionGetMediaSubType(format)
+                if let previous = subtype, previous != value { return nil }
+                subtype = value
+            }
+        }
+        guard let code = subtype else { return nil }
+        return withUnsafeBytes(of: code.bigEndian) {
+            String(bytes: $0, encoding: .ascii)?.trimmingCharacters(in: .whitespaces)
+        }
+    }
+
+    private static func averageBitrate(_ url: URL, seconds: Double) -> Int? {
+        guard seconds.isFinite, seconds > 0,
+              let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size > 0 else { return nil }
+        return Int(exactly: (Double(size) * bitsPerByte / seconds).rounded())
+    }
+
     public func getMediaInfoJson(_ path: String)->[String : Any?] {
         let url = Utility.getPathUrl(path)
         let asset = avController.getVideoAsset(url)
         guard let track = avController.getTrack(asset) else { return [:] }
         
-        let playerItem = AVPlayerItem(url: url)
-        let metadataAsset = playerItem.asset
+        let audioTracks = asset.tracks(withMediaType: .audio)
+        let audioCodec = Self.codec(audioTracks)
+        let videoCodec = audioTracks.isEmpty || audioCodec != nil
+            ? Self.codec(asset.tracks(withMediaType: .video)) : nil
+        let orientation = avController.getVideoOrientation(track)
         
-        let orientation = avController.getVideoOrientation(path)
-        
-        let title = avController.getMetaDataByTag(metadataAsset,key: "title")
-        let author = avController.getMetaDataByTag(metadataAsset,key: "author")
+        let title = avController.getMetaDataByTag(asset,key: "title")
+        let author = avController.getMetaDataByTag(asset,key: "author")
         
         let duration = asset.duration.seconds * 1000
         let filesize = track.totalSampleDataLength
@@ -122,6 +152,9 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         let height = abs(size.height)
         
         let dictionary = [
+            Self.videoCodecKey: videoCodec,
+            Self.audioCodecKey: audioCodec,
+            Self.bitrateKey: Self.averageBitrate(url, seconds: asset.duration.seconds),
             "path":Utility.excludeFileProtocol(path),
             "title":title,
             "author":author,

@@ -13,6 +13,13 @@ const _cancel = 'cancelCompression';
 const _progress = 'updateProgress';
 const _channel = MethodChannel('video_compress');
 const _rate = 3000000;
+const _info = 'getMediaInfo';
+const _videoKey = 'videoCodec';
+const _audioKey = 'audioCodec';
+const _rateKey = 'bitrate';
+const _avc = 'video/avc';
+const _aac = 'audio/mp4a-latm';
+const _silentAvc = 'avc1';
 const _side = 1080;
 const _start = 2;
 const _tail = 3;
@@ -43,6 +50,32 @@ void main() {
     VideoCompress.compressProgress$.subscribe(null);
     calls.clear();
     progress.clear();
+  });
+
+  test('한 번의 정보 요청으로 영상과 음성 코덱, 전체 평균 비트레이트를 읽는다', () async {
+    const metadata = {..._result, _videoKey: _avc, _audioKey: _aac, _rateKey: _rate};
+    messenger.setMockMethodCallHandler(_channel, (call) async {
+      calls.add(call);
+      return jsonEncode(metadata);
+    });
+    final info = await VideoCompress.getMediaInfo(_input);
+    expect(calls.single.method, _info);
+    expect(info.videoCodec, _avc);
+    expect(info.audioCodec, _aac);
+    expect(info.bitrate, _rate);
+    expect(info.toJson(), containsPair(_rateKey, _rate));
+    expect(info.toJson(), containsPair(_videoKey, _avc));
+    expect(info.toJson(), containsPair(_audioKey, _aac));
+  });
+
+  test('무음과 이전 응답에서 없는 정보는 null로 남는다', () async {
+    final silent = MediaInfo.fromJson({..._result, _videoKey: _silentAvc});
+    expect(silent.videoCodec, _silentAvc);
+    expect(silent.audioCodec, isNull);
+    final legacy = await VideoCompress.getMediaInfo(_input);
+    expect(legacy.videoCodec, isNull);
+    expect(legacy.audioCodec, isNull);
+    expect(legacy.bitrate, isNull);
   });
 
   test('화면 편집 없이 목표 비트레이트와 구간, 음소거, 프레임 수를 전달한다', () async {

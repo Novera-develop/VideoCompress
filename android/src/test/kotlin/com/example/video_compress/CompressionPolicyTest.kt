@@ -9,6 +9,20 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicBoolean
 
 class CompressionPolicyTest {
+    @Test fun readsTrackMimeTypesWithoutAssumingTrackOrderOrAudio() {
+        assertEquals(AVC to AAC, Utility.trackCodecs(listOf(AAC, AVC)))
+        assertEquals(HEVC to null, Utility.trackCodecs(listOf(HEVC)))
+        assertNull(Utility.trackCodecs(listOf(AVC, null)))
+        assertNull(Utility.trackCodecs(listOf(AVC, AAC, OPUS)))
+        assertNull(Utility.trackCodecs(listOf(AVC, HEVC))?.first)
+    }
+
+    @Test fun bitrateUsesWholeFileAndRequiresPositiveSizeAndDuration() {
+        assertEquals(TARGET.toLong(), Utility.averageBitrate(FILE_BYTES, CLIP_MS))
+        assertNull(Utility.averageBitrate(FILE_BYTES, 0))
+        assertNull(Utility.averageBitrate(0, CLIP_MS))
+    }
+
     @Test fun cbrRequiresAndroid12AndABitrate() {
         val disabled = AtomicBoolean()
         fun usesCbr(api: Int, bitrate: Int?) = CbrAttempt(disabled).create(
@@ -183,6 +197,12 @@ class CompressionPolicyTest {
     }
 
     companion object {
+        private const val AVC = "video/avc"
+        private const val HEVC = "video/hevc"
+        private const val AAC = "audio/mp4a-latm"
+        private const val OPUS = "audio/opus"
+        private const val FILE_BYTES = 3_750_000L
+        private const val CLIP_MS = 10_000L
         private const val TARGET = 3_000_000
         private const val ANDROID_11 = 30
         private const val ANDROID_12 = 31

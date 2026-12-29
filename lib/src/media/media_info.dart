@@ -1,6 +1,13 @@
 import 'dart:io';
 
 class MediaInfo {
+  static const _videoCodec = 'videoCodec';
+  static const _audioCodec = 'audioCodec';
+  static const _bitrate = 'bitrate';
+
+  String? videoCodec;
+  String? audioCodec;
+  int? bitrate;
   String? path;
   String? title;
   String? author;
@@ -28,9 +35,15 @@ class MediaInfo {
     this.duration,
     this.isCancel,
     this.file,
+    this.videoCodec,
+    this.audioCodec,
+    this.bitrate,
   });
 
   MediaInfo.fromJson(Map<String, dynamic> json) {
+    if (json[_videoCodec] is String) videoCodec = json[_videoCodec];
+    if (json[_audioCodec] is String) audioCodec = json[_audioCodec];
+    if (json[_bitrate] is int) bitrate = json[_bitrate];
     path = json['path'];
     title = json['title'];
     author = json['author'];
@@ -45,6 +58,9 @@ class MediaInfo {
 
   Map<String, dynamic> toJson() {
     final data = <String, dynamic>{};
+    if (videoCodec != null) data[_videoCodec] = videoCodec;
+    if (audioCodec != null) data[_audioCodec] = audioCodec;
+    if (bitrate != null) data[_bitrate] = bitrate;
     data['path'] = path;
     data['title'] = title;
     data['author'] = author;

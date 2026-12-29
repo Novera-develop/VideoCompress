@@ -100,18 +100,48 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         }
     }
     
+    private static let videoCodecKey = "videoCodec"
+    private static let audioCodecKey = "audioCodec"
+    private static let bitrateKey = "bitrate"
+    private static let bitsPerByte = 8.0
+
+    private static func codec(_ tracks: [AVAssetTrack]) -> String? {
+        var subtype: FourCharCode?
+        for track in tracks {
+            guard let formats = track.formatDescriptions as? [CMFormatDescription],
+                  !formats.isEmpty else { return nil }
+            for format in formats {
+                let value = CMFormatDescriptionGetMediaSubType(format)
+                if let previous = subtype, previous != value { return nil }
+                subtype = value
+            }
+        }
+        guard let code = subtype else { return nil }
+        return withUnsafeBytes(of: code.bigEndian) {
+            String(bytes: $0, encoding: .ascii)?.trimmingCharacters(in: .whitespaces)
+        }
+    }
+
+    private static func averageBitrate(_ url: URL, seconds: Double) -> Int? {
+        guard seconds.isFinite, seconds > 0,
+              let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size > 0 else { return nil }
+        return Int(exactly: (Double(size) * bitsPerByte / seconds).rounded())
+    }
+
     public func getMediaInfoJson(_ path: String)->[String : Any?] {
         let url = Utility.getPathUrl(path)
         let asset = avController.getVideoAsset(url)
         guard let track = avController.getTrack(asset) else { return [:] }
         
-        let playerItem = AVPlayerItem(url: url)
-        let metadataAsset = playerItem.asset
+        let audioTracks = asset.tracks(withMediaType: .audio)
+        let audioCodec = Self.codec(audioTracks)
+        let videoCodec = audioTracks.isEmpty || audioCodec != nil
+            ? Self.codec(asset.tracks(withMediaType: .video)) : nil
+        let orientation = avController.getVideoOrientation(track)
         
-        let orientation = avController.getVideoOrientation(path)
-        
-        let title = avController.getMetaDataByTag(metadataAsset,key: "title")
-        let author = avController.getMetaDataByTag(metadataAsset,key: "author")
+        let title = avController.getMetaDataByTag(asset,key: "title")
+        let author = avController.getMetaDataByTag(asset,key: "author")
         
         let duration = asset.duration.seconds * 1000
         let filesize = track.totalSampleDataLength
@@ -122,6 +152,9 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         let height = abs(size.height)
         
         let dictionary = [
+            Self.videoCodecKey: videoCodec,
+            Self.audioCodecKey: audioCodec,
+            Self.bitrateKey: Self.averageBitrate(url, seconds: asset.duration.seconds),
             "path":Utility.excludeFileProtocol(path),
             "title":title,
             "author":author,
@@ -141,13 +174,26 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
     }
     
     
-    @objc private func updateProgress(timer:Timer) {
-        let asset = timer.userInfo as! AVAssetExportSession
-        if(!stopCommand) {
-            channel.invokeMethod("updateProgress", arguments: "\(String(describing: asset.progress * 100))")
-        }
+    private static let progressMethod = "updateProgress"
+    private var lastProgress: Double?
+    private var lastProgressAt: CFTimeInterval = 0
+
+    private func reportProgress(_ percent: Double, completed: Bool = false) {
+        let now = CACurrentMediaTime()
+        guard !stopCommand, percent != lastProgress else { return }
+        guard completed || (percent < BitrateTranscoder.progressScale &&
+            (lastProgress == nil || now - lastProgressAt >= BitrateTranscoder.progressInterval)) else { return }
+        lastProgress = percent
+        lastProgressAt = now
+        channel.invokeMethod(Self.progressMethod, arguments: "\(percent)")
     }
-    
+
+    @objc private func updateProgress(timer: Timer) {
+        let asset = timer.userInfo as! AVAssetExportSession
+        guard timer.isValid, asset === exporter else { return }
+        reportProgress(Double(asset.progress) * BitrateTranscoder.progressScale)
+    }
+
     private func getExportPreset(_ quality: NSNumber)->String {
         switch(quality) {
         case 1:
@@ -174,6 +220,7 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
                                _ targetBitrate: Int?,_ maxShortSide: Int?,
                                _ edit: VideoEditSpec?,
                                _ result: @escaping FlutterResult) {
+        lastProgress = nil
         let sourceVideoUrl = Utility.getPathUrl(path)
         let sourceVideoType = "mp4"
         
@@ -226,7 +273,7 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         
         Utility.deleteFile(compressionUrl.absoluteString)
         
-        let timer = Timer.scheduledTimer(timeInterval: 0.1, target: self, selector: #selector(self.updateProgress),
+        let timer = Timer.scheduledTimer(timeInterval: BitrateTranscoder.progressInterval, target: self, selector: #selector(self.updateProgress),
                                          userInfo: exporter, repeats: true)
         
         exporter.exportAsynchronously(completionHandler: {
@@ -261,7 +308,10 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
             var json = self.getMediaInfoJson(Utility.excludeEncoding(compressionUrl.path))
             json["isCancel"] = false
             let jsonString = Utility.keyValueToJson(json)
-            result(jsonString)
+            DispatchQueue.main.async {
+                self.reportProgress(BitrateTranscoder.progressScale, completed: true)
+                result(jsonString)
+            }
         })
         self.exporter = exporter
     }
@@ -282,8 +332,8 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         DispatchQueue.global(qos: .userInitiated).async {
             transcoder.start(progress: { progress in
                 DispatchQueue.main.async {
-                    if !self.stopCommand {
-                        self.channel.invokeMethod("updateProgress", arguments: "\(progress)")
+                    if self.bitrateTranscoder === transcoder {
+                        self.reportProgress(progress)
                     }
                 }
             }, completion: { succeeded, cancelled in
@@ -310,6 +360,7 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
                     var json = self.getMediaInfoJson(Utility.excludeEncoding(outputUrl.path))
                     json["isCancel"] = false
                     json["skippedFrames"] = transcoder.skippedFrameCount
+                    self.reportProgress(BitrateTranscoder.progressScale, completed: true)
                     result(Utility.keyValueToJson(json))
                 }
             })

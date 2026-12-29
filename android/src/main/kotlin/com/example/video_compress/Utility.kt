@@ -2,12 +2,15 @@ package com.example.video_compress
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
-import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
 import java.io.File
+import java.io.FileDescriptor
+import kotlin.math.roundToLong
 
 class Utility(private val channelName: String) {
 
@@ -33,81 +36,89 @@ class Utility(private val channelName: String) {
 
     fun getMediaInfoJson(context: Context, path: String): JSONObject {
         val file = File(path)
-        val retriever = MediaMetadataRetriever()
-
-        retriever.setDataSource(context, Uri.fromFile(file))
-
-        val durationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-        val title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE) ?: ""
-        val author = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_AUTHOR) ?: ""
-        val widthStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-        val heightStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-        val duration = java.lang.Long.parseLong(durationStr)
-        var width = java.lang.Long.parseLong(widthStr)
-        var height = java.lang.Long.parseLong(heightStr)
-        val filesize = file.length()
-        val orientation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
-            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
-        } else {
-            null
+        return checkNotNull(context.contentResolver.openFileDescriptor(Uri.fromFile(file), READ_ONLY)).use {
+            readMediaInfo(file, path, it.fileDescriptor)
         }
-        val ori = orientation?.toIntOrNull()
-        if (ori != null && isLandscapeImage(ori)) {
-            val tmp = width
-            width = height
-            height = tmp
-        }
-
-        retriever.release()
-
-        val json = JSONObject()
-
-        json.put("path", path)
-        json.put("title", title)
-        json.put("author", author)
-        json.put("width", width)
-        json.put("height", height)
-        json.put("duration", duration)
-        json.put("filesize", filesize)
-        if (ori != null) {
-            json.put("orientation", ori)
-        }
-
-        return json
     }
 
-    fun getBitmap(path: String, position: Long, result: MethodChannel.Result): Bitmap {
-        var bitmap: Bitmap? = null
+    private fun readMediaInfo(file: File, path: String, descriptor: FileDescriptor): JSONObject {
         val retriever = MediaMetadataRetriever()
-
         try {
-            retriever.setDataSource(path)
-            bitmap = retriever.getFrameAtTime(position, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-        } catch (ex: IllegalArgumentException) {
-            result.error(channelName, "Assume this is a corrupt video file", null)
-        } catch (ex: RuntimeException) {
-            result.error(channelName, "Assume this is a corrupt video file", null)
-        } finally {
-            try {
-                retriever.release()
-            } catch (ex: RuntimeException) {
-                result.error(channelName, "Ignore failures while cleaning up", null)
+            retriever.setDataSource(descriptor)
+
+            val durationStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+            val title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE) ?: ""
+            val author = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_AUTHOR) ?: ""
+            val widthStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+            val heightStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+            val duration = checkNotNull(durationStr).toLong()
+            var width = checkNotNull(widthStr).toLong()
+            var height = checkNotNull(heightStr).toLong()
+            val filesize = file.length()
+            val orientation = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+            } else {
+                null
             }
+            val ori = orientation?.toIntOrNull()
+            if (ori != null && !isLandscapeImage(ori)) {
+                val tmp = width
+                width = height
+                height = tmp
+            }
+
+            val json = JSONObject()
+
+            json.put("path", path)
+            json.put("title", title)
+            json.put("author", author)
+            json.put("width", width)
+            json.put("height", height)
+            json.put("duration", duration)
+            json.put("filesize", filesize)
+            json.put(BITRATE, averageBitrate(filesize, duration))
+            val codecs = try {
+                readCodecs(descriptor)
+            } catch (_: Exception) {
+                null
+            }
+            json.put(VIDEO_CODEC, codecs?.first)
+            json.put(AUDIO_CODEC, codecs?.second)
+            if (ori != null) {
+                json.put("orientation", ori)
+            }
+
+            return json
+        } finally {
+            retriever.release()
         }
+    }
 
-        if (bitmap == null) result.success(emptyArray<Int>())
-
-        val width = bitmap!!.width
-        val height = bitmap.height
-        val max = Math.max(width, height)
-        if (max > 512) {
-            val scale = 512f / max
-            val w = Math.round(scale * width)
-            val h = Math.round(scale * height)
-            bitmap = Bitmap.createScaledBitmap(bitmap, w, h, true)
+    private fun readCodecs(descriptor: FileDescriptor): Pair<String?, String?>? {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(descriptor)
+            return trackCodecs(List(extractor.trackCount) {
+                extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)
+            })
+        } finally {
+            extractor.release()
         }
+    }
 
-        return bitmap!!
+    fun getBitmap(path: String, position: Long): Bitmap {
+        val retriever = MediaMetadataRetriever()
+        val bitmap = try {
+            retriever.setDataSource(path)
+            checkNotNull(retriever.getFrameAtTime(position, MediaMetadataRetriever.OPTION_CLOSEST_SYNC))
+        } finally {
+            retriever.release()
+        }
+        val max = maxOf(bitmap.width, bitmap.height)
+        if (max <= THUMBNAIL_LIMIT) return bitmap
+        val scale = THUMBNAIL_LIMIT.toFloat() / max
+        return Bitmap.createScaledBitmap(bitmap, Math.round(scale * bitmap.width),
+            Math.round(scale * bitmap.height), true)
     }
 
     fun getFileNameWithGifExtension(path: String): String {
@@ -127,8 +138,29 @@ class Utility(private val channelName: String) {
         return fileName
     }
 
-    fun deleteAllCache(context: Context, result: MethodChannel.Result) {
-        val dir = context.getExternalFilesDir("video_compress")
-        result.success(dir?.deleteRecursively())
+    fun deleteAllCache(context: Context) = context.getExternalFilesDir(channelName)?.deleteRecursively()
+
+    companion object {
+        private const val READ_ONLY = "r"
+        private const val VIDEO_CODEC = "videoCodec"
+        private const val AUDIO_CODEC = "audioCodec"
+        private const val BITRATE = "bitrate"
+        private const val VIDEO_PREFIX = "video/"
+        private const val AUDIO_PREFIX = "audio/"
+        private const val BITS_PER_BYTE_MS = 8_000.0
+
+        internal fun averageBitrate(bytes: Long, durationMs: Long): Long? =
+            if (bytes > 0 && durationMs > 0) (bytes * BITS_PER_BYTE_MS / durationMs).roundToLong() else null
+
+        internal fun trackCodecs(types: List<String?>): Pair<String?, String?>? {
+            if (types.any { it.isNullOrBlank() }) return null
+            val distinct = types.filterNotNull().distinct()
+            val video = distinct.filter { it.startsWith(VIDEO_PREFIX) }.singleOrNull()
+            val audio = distinct.filter { it.startsWith(AUDIO_PREFIX) }
+            if (audio.isNotEmpty() && audio.singleOrNull() == null) return null
+            return video to audio.singleOrNull()
+        }
+
+        private const val THUMBNAIL_LIMIT = 512
     }
 }

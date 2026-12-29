@@ -40,12 +40,7 @@ class AvController: NSObject {
         return track
     }
     
-    public func getVideoOrientation(_ path:String)-> Int? {
-        let url = Utility.getPathUrl(path)
-        let asset = getVideoAsset(url)
-        guard let track = getTrack(asset) else {
-            return nil
-        }
+    public func getVideoOrientation(_ track: AVAssetTrack)-> Int? {
         let size = track.naturalSize
         let txf = track.preferredTransform
         if size.width == txf.tx && size.height == txf.ty {

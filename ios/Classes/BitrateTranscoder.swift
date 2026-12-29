@@ -15,8 +15,8 @@ final class BitrateTranscoder {
     private static let defaultAudioSampleRate: Double = 44_100
     private static let maxAudioSampleRate: Double = 48_000
     private static let pcmBitDepth = 16
-    private static let progressScale = 100.0
-    private static let progressInterval: CFTimeInterval = 0.1
+    static let progressScale = 100.0
+    static let progressInterval: CFTimeInterval = 0.25
     private static let watchdogInterval: DispatchTimeInterval = .milliseconds(250)
 
     private let asset: AVAsset

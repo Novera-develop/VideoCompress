@@ -141,13 +141,26 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
     }
     
     
-    @objc private func updateProgress(timer:Timer) {
-        let asset = timer.userInfo as! AVAssetExportSession
-        if(!stopCommand) {
-            channel.invokeMethod("updateProgress", arguments: "\(String(describing: asset.progress * 100))")
-        }
+    private static let progressMethod = "updateProgress"
+    private var lastProgress: Double?
+    private var lastProgressAt: CFTimeInterval = 0
+
+    private func reportProgress(_ percent: Double, completed: Bool = false) {
+        let now = CACurrentMediaTime()
+        guard !stopCommand, percent != lastProgress else { return }
+        guard completed || (percent < BitrateTranscoder.progressScale &&
+            (lastProgress == nil || now - lastProgressAt >= BitrateTranscoder.progressInterval)) else { return }
+        lastProgress = percent
+        lastProgressAt = now
+        channel.invokeMethod(Self.progressMethod, arguments: "\(percent)")
     }
-    
+
+    @objc private func updateProgress(timer: Timer) {
+        let asset = timer.userInfo as! AVAssetExportSession
+        guard timer.isValid, asset === exporter else { return }
+        reportProgress(Double(asset.progress) * BitrateTranscoder.progressScale)
+    }
+
     private func getExportPreset(_ quality: NSNumber)->String {
         switch(quality) {
         case 1:
@@ -174,6 +187,7 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
                                _ targetBitrate: Int?,_ maxShortSide: Int?,
                                _ edit: VideoEditSpec?,
                                _ result: @escaping FlutterResult) {
+        lastProgress = nil
         let sourceVideoUrl = Utility.getPathUrl(path)
         let sourceVideoType = "mp4"
         
@@ -226,7 +240,7 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         
         Utility.deleteFile(compressionUrl.absoluteString)
         
-        let timer = Timer.scheduledTimer(timeInterval: 0.1, target: self, selector: #selector(self.updateProgress),
+        let timer = Timer.scheduledTimer(timeInterval: BitrateTranscoder.progressInterval, target: self, selector: #selector(self.updateProgress),
                                          userInfo: exporter, repeats: true)
         
         exporter.exportAsynchronously(completionHandler: {
@@ -261,7 +275,10 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
             var json = self.getMediaInfoJson(Utility.excludeEncoding(compressionUrl.path))
             json["isCancel"] = false
             let jsonString = Utility.keyValueToJson(json)
-            result(jsonString)
+            DispatchQueue.main.async {
+                self.reportProgress(BitrateTranscoder.progressScale, completed: true)
+                result(jsonString)
+            }
         })
         self.exporter = exporter
     }
@@ -282,8 +299,8 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         DispatchQueue.global(qos: .userInitiated).async {
             transcoder.start(progress: { progress in
                 DispatchQueue.main.async {
-                    if !self.stopCommand {
-                        self.channel.invokeMethod("updateProgress", arguments: "\(progress)")
+                    if self.bitrateTranscoder === transcoder {
+                        self.reportProgress(progress)
                     }
                 }
             }, completion: { succeeded, cancelled in
@@ -310,6 +327,7 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
                     var json = self.getMediaInfoJson(Utility.excludeEncoding(outputUrl.path))
                     json["isCancel"] = false
                     json["skippedFrames"] = transcoder.skippedFrameCount
+                    self.reportProgress(BitrateTranscoder.progressScale, completed: true)
                     result(Utility.keyValueToJson(json))
                 }
             })

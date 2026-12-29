@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.RectF
+import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -14,11 +15,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
+import android.util.Size
 import androidx.media3.common.Effect
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.OverlaySettings
+import androidx.media3.common.util.MediaFormatUtil
 import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.Crop
 import androidx.media3.common.GlObjectsProvider
@@ -34,10 +38,13 @@ import androidx.media3.effect.TextureOverlay
 import androidx.media3.transformer.AudioEncoderSettings
 import androidx.media3.transformer.Codec
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultCodec
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
+import androidx.media3.transformer.EncoderSelector
+import androidx.media3.transformer.EncoderUtil
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
@@ -240,6 +247,7 @@ internal class MediaEditTranscoder(
     private val includeAudio: Boolean,
     private val bitrate: Int?,
     private val maxShortSide: Int,
+    private val legacyRate: Boolean,
     private val listener: Listener,
 ) {
     interface Listener {
@@ -287,17 +295,23 @@ internal class MediaEditTranscoder(
             .setRequestedAudioEncoderSettings(AudioEncoderSettings.Builder()
                 .setBitrate(CompressionPolicy.AUDIO_BITRATE).build())
             .build()
+        val cbr = CbrAttempt()
         val transformer = Transformer.Builder(context.applicationContext)
             .setVideoMimeType(MimeTypes.VIDEO_H264)
             .setAudioMimeType(MimeTypes.AUDIO_AAC)
-            .setEncoderFactory(FrameRateEncoderFactory(encoderFactory, frameRate))
+            .setEncoderFactory(FrameRateEncoderFactory(
+                encoderFactory, frameRate, context.applicationContext, bitrate.takeUnless { legacyRate }, cbr,
+            ))
             .addListener(object : Transformer.Listener {
                 override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                     finish { listener.onCompleted() }
                 }
 
                 override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
-                    finish { listener.onFailed(exportException) }
+                    finish {
+                        cbr.onExportFailure()
+                        listener.onFailed(exportException)
+                    }
                 }
             })
             .build()
@@ -472,13 +486,76 @@ internal class MediaEditTranscoder(
 private class FrameRateEncoderFactory(
     private val delegate: DefaultEncoderFactory,
     private val limit: Int,
+    private val context: Context,
+    private val bitrate: Int?,
+    private val cbr: CbrAttempt,
 ) : Codec.EncoderFactory by delegate {
     override fun videoNeedsEncoding() = delegate.videoNeedsEncoding()
     override fun audioNeedsEncoding() = delegate.audioNeedsEncoding()
 
     override fun createForVideoEncoding(format: Format, logSessionId: LogSessionId?): Codec {
         val rate = CompressionPolicy.frameRate(format.frameRate, limit)
-        return delegate.createForVideoEncoding(format.buildUpon().setFrameRate(rate).build(), logSessionId)
+        val requested = format.buildUpon().setFrameRate(rate).build()
+        return cbr.create(Build.VERSION.SDK_INT, bitrate,
+            direct = { createCbrEncoder(requested, it) },
+            fallback = { delegate.createForVideoEncoding(requested, logSessionId) },
+        )
+    }
+
+    private fun createCbrEncoder(format: Format, target: Int): Codec {
+        val mime = MimeTypes.VIDEO_H264
+        require(format.sampleMimeType == mime)
+        val fps = format.frameRate.roundToInt()
+        val area = format.width * format.height
+        val candidates = EncoderSelector.DEFAULT.selectEncoderInfos(mime).mapNotNull { info ->
+            val size = EncoderUtil.getSupportedResolution(info, mime, format.width, format.height)
+                ?: return@mapNotNull null
+            val capabilities = info.getCapabilitiesForType(mime).videoCapabilities
+            if (capabilities?.areSizeAndRateSupported(size.width, size.height, fps.toDouble()) != true) {
+                return@mapNotNull null
+            }
+            val closest = EncoderUtil.getSupportedBitrateRange(info, mime).clamp(target)
+            Candidate(info, size, abs(area - size.width * size.height), abs(target - closest))
+        }
+        val closest = candidates.minWith(compareBy({ it.areaDifference }, { it.bitrateDifference }))
+        val (info, size) = candidates.first {
+            it.areaDifference == closest.areaDifference && it.bitrateDifference == closest.bitrateDifference &&
+                EncoderUtil.isBitrateModeSupported(it.info, mime, VideoEncoderSettings.DEFAULT.bitrateMode)
+        }
+        val chosen = format.buildUpon().setWidth(size.width).setHeight(size.height).setAverageBitrate(target).build()
+        val media = MediaFormat.createVideoFormat(mime, size.width, size.height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, target)
+            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, CompressionPolicy.KEY_FRAME_INTERVAL.toInt())
+            setInteger(MediaFormat.KEY_PRIORITY, BEST_EFFORT_PRIORITY)
+            setInteger(MediaFormat.KEY_OPERATING_RATE, ENCODER_OPERATING_RATE)
+            val profile = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+            val level = EncoderUtil.findHighestSupportedEncodingLevel(info, mime, profile)
+            if (level != EncoderUtil.LEVEL_UNSET) {
+                setInteger(MediaFormat.KEY_PROFILE, profile)
+                setInteger(MediaFormat.KEY_LEVEL, level)
+            }
+            MediaFormatUtil.maybeSetColorInfo(this, format.colorInfo)
+        }
+        return DefaultCodec(context, chosen, media, info.name, false, null).also {
+            Log.i(TAG, CBR_SELECTED)
+        }
+    }
+
+    private data class Candidate(
+        val info: MediaCodecInfo,
+        val size: Size,
+        val areaDifference: Int,
+        val bitrateDifference: Int,
+    )
+
+    companion object {
+        private const val TAG = "video_compress"
+        private const val CBR_SELECTED = "encoder=CBR"
+        private const val BEST_EFFORT_PRIORITY = 1
+        private const val ENCODER_OPERATING_RATE = 1000
     }
 }
 

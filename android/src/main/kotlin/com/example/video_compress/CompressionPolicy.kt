@@ -1,5 +1,6 @@
 package com.example.video_compress
 
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 internal object CompressionPolicy {
@@ -33,6 +34,32 @@ internal object CompressionPolicy {
         if (durationMs > 0 && trimEndSeconds != null && trimEndSeconds > 0) {
             (durationMs - trimEndSeconds * MS_PER_SECOND).coerceAtLeast(0L)
         } else null
+}
+
+internal class CbrAttempt(private val disabled: AtomicBoolean = disabledForProcess) {
+    @Volatile private var usingCbr = false
+
+    fun <T : Any> create(api: Int, bitrate: Int?, direct: (Int) -> T, fallback: () -> T): T {
+        if (api >= ANDROID_12 && bitrate != null && !disabled.get()) {
+            try {
+                val encoder = direct(bitrate)
+                usingCbr = true
+                return encoder
+            } catch (_: Exception) {
+                disabled.set(true)
+            }
+        }
+        return fallback()
+    }
+
+    fun onExportFailure() {
+        if (usingCbr) disabled.set(true)
+    }
+
+    companion object {
+        private const val ANDROID_12 = 31
+        private val disabledForProcess = AtomicBoolean()
+    }
 }
 
 internal class FrameSelector(private val limit: Int) {

@@ -3,10 +3,72 @@ package com.example.video_compress
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicBoolean
 
 class CompressionPolicyTest {
+    @Test fun cbrRequiresAndroid12AndABitrate() {
+        val disabled = AtomicBoolean()
+        fun usesCbr(api: Int, bitrate: Int?) = CbrAttempt(disabled).create(
+            api, bitrate, direct = { it == TARGET }, fallback = { false },
+        )
+        assertFalse(usesCbr(ANDROID_11, TARGET))
+        assertFalse(usesCbr(ANDROID_12, null))
+        assertTrue(usesCbr(ANDROID_12, TARGET))
+        assertTrue(usesCbr(ANDROID_13, TARGET))
+    }
+
+    @Test fun failedCbrCreationFallsBackOnceAndSkipsLaterAttemptsInThisProcess() {
+        val disabled = AtomicBoolean()
+        var directCalls = 0
+        var defaultCalls = 0
+        fun create() = CbrAttempt(disabled).create(ANDROID_13, TARGET,
+            direct = {
+                directCalls++
+                throw IllegalArgumentException()
+            },
+            fallback = { ++defaultCalls },
+        )
+        assertEquals(1, create())
+        assertEquals(2, create())
+        assertEquals(1, directCalls)
+    }
+
+    @Test fun failedCbrExportUsesDefaultForHdrRetryAndLaterRequests() {
+        val disabled = AtomicBoolean()
+        val state = CompressionState(hasBitrate = true, hasEdit = false)
+        val first = CbrAttempt(disabled)
+        fun usesCbr(attempt: CbrAttempt) =
+            attempt.create(ANDROID_13, TARGET, direct = { true }, fallback = { false })
+        assertTrue(usesCbr(first))
+        first.onExportFailure()
+        assertTrue(state.retry(Engine.MEDIA3, hdr = true))
+        assertEquals(Engine.MEDIA3_AS_SDR, state.engine)
+        assertFalse(usesCbr(CbrAttempt(disabled)))
+        assertTrue(state.retry(Engine.MEDIA3_AS_SDR, hdr = true))
+        assertEquals(Engine.TRANSCODER, state.engine)
+        assertFalse(usesCbr(CbrAttempt(disabled)))
+        assertTrue(usesCbr(CbrAttempt(AtomicBoolean())))
+    }
+
+    @Test fun errorBeforeVideoEncodingDoesNotDisableCbr() {
+        val disabled = AtomicBoolean()
+        CbrAttempt(disabled).onExportFailure()
+        assertFalse(disabled.get())
+    }
+
+    @Test fun defaultFactoryFailureIsPassedToExistingRetryLogic() {
+        val attempt = CbrAttempt(AtomicBoolean())
+        assertThrows(IllegalStateException::class.java) {
+            attempt.create<Boolean>(ANDROID_13, TARGET,
+                direct = { throw IllegalArgumentException() },
+                fallback = { throw IllegalStateException() },
+            )
+        }
+    }
+
     @Test fun scalesLandscapeAndPortraitWithoutUpscaling() {
         assertEquals(1280 to 720, CompressionPolicy.outputSize(1920f, 1080f, 720))
         assertEquals(720 to 1280, CompressionPolicy.outputSize(1080f, 1920f, 720))
@@ -118,5 +180,12 @@ class CompressionPolicyTest {
         assertTrue(state.report(20.0, 502L))
         assertTrue(state.report(100.0, 503L))
         assertFalse(state.report(100.0, 504L))
+    }
+
+    companion object {
+        private const val TARGET = 3_000_000
+        private const val ANDROID_11 = 30
+        private const val ANDROID_12 = 31
+        private const val ANDROID_13 = 33
     }
 }

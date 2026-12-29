@@ -2,10 +2,14 @@ package com.example.video_compress
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import com.otaliastudios.transcoder.Transcoder
 import com.otaliastudios.transcoder.TranscoderListener
 import com.otaliastudios.transcoder.resize.AtMostResizer
+import com.otaliastudios.transcoder.source.DataSourceWrapper
 import com.otaliastudios.transcoder.source.TrimDataSource
 import com.otaliastudios.transcoder.source.UriDataSource
 import com.otaliastudios.transcoder.strategy.DefaultAudioStrategy
@@ -19,8 +23,8 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.*
+import java.util.UUID
+import java.util.concurrent.Executors
 import java.util.concurrent.Future
 
 /**
@@ -31,12 +35,8 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
 
     private var _context: Context? = null
     private var _channel: MethodChannel? = null
-    private val TAG = "VideoCompressPlugin"
-    private val LOG = Logger(TAG)
-    private var transcodeFuture:Future<Void>? = null
-    // 편집이 있을 때 쓰는 Media3 경로와 그 결과 콜백(취소 때 null 로 답한다).
-    private var editTranscoder: MediaEditTranscoder? = null
-    private var editResult: MethodChannel.Result? = null
+    private val main = Handler(Looper.getMainLooper())
+    private var active: Compression? = null
     var channelName = "video_compress"
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -49,211 +49,271 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
         }
 
         when (call.method) {
-            "getByteThumbnail" -> {
-                val path = call.argument<String>("path")
-                val quality = call.argument<Int>("quality")!!
-                val position = call.argument<Int>("position")!! // to long
-                ThumbnailUtility(channelName).getByteThumbnail(path!!, quality, position.toLong(), result)
+            BYTE_THUMBNAIL, FILE_THUMBNAIL -> background(result) {
+                val path = call.argument<String>(PATH)!!
+                val quality = call.argument<Int>(QUALITY)!!
+                val position = call.argument<Int>(POSITION)!!.toLong()
+                val thumbnails = ThumbnailUtility(channelName)
+                if (call.method == BYTE_THUMBNAIL) thumbnails.getByteThumbnail(path, quality, position)
+                else thumbnails.getFileThumbnail(context, path, quality, position)
             }
-            "getFileThumbnail" -> {
-                val path = call.argument<String>("path")
-                val quality = call.argument<Int>("quality")!!
-                val position = call.argument<Int>("position")!! // to long
-                ThumbnailUtility("video_compress").getFileThumbnail(context, path!!, quality,
-                        position.toLong(), result)
+            "getMediaInfo" -> background(result) {
+                Utility(channelName).getMediaInfoJson(context, call.argument<String>(PATH)!!).toString()
             }
-            "getMediaInfo" -> {
-                val path = call.argument<String>("path")
-                result.success(Utility(channelName).getMediaInfoJson(context, path!!).toString())
-            }
-            "deleteAllCache" -> {
-                result.success(Utility(channelName).deleteAllCache(context, result));
-            }
+            "deleteAllCache" -> background(result) { Utility(channelName).deleteAllCache(context) }
             "setLogLevel" -> {
                 val logLevel = call.argument<Int>("logLevel")!!
                 Logger.setLogLevel(logLevel)
                 result.success(true);
             }
             "cancelCompression" -> {
-                transcodeFuture?.cancel(true)
-                editTranscoder?.cancel()
-                editTranscoder = null
-                editResult?.success(null)
-                editResult = null
-                result.success(false);
+                active?.cancel()
+                result.success(false)
             }
             "compressVideo" -> {
-                val path = call.argument<String>("path")!!
-                val quality = call.argument<Int>("quality")!!
-                val deleteOrigin = call.argument<Boolean>("deleteOrigin")!!
-                val startTime = call.argument<Int>("startTime")
-                val duration = call.argument<Int>("duration")
-                val includeAudio = call.argument<Boolean>("includeAudio") ?: true
-                val frameRate = if (call.argument<Int>("frameRate")==null) 30 else call.argument<Int>("frameRate")
-                val targetBitrate = call.argument<Int>("targetBitrate")
-                val maxShortSide = call.argument<Int>("maxShortSide")
-                val edit = VideoEditSpec.from(call.argument<Map<*, *>>("edit"))
-
-                val tempDir: String = context.getExternalFilesDir("video_compress")!!.absolutePath
-                val out = SimpleDateFormat("yyyy-MM-dd hh-mm-ss").format(Date())
-                val destPath: String = tempDir + File.separator + "VID_" + out + path.hashCode() + ".mp4"
-
-                if (edit != null && !edit.isIdentity) {
-                    startEditTranscode(context, channel, result, path, destPath, edit, startTime, duration,
-                        includeAudio, targetBitrate, maxShortSide ?: DEFAULT_MAX_SHORT_SIDE, deleteOrigin)
-                    return
-                }
-
-                var videoTrackStrategy: TrackStrategy = DefaultVideoStrategy.atMost(340).build();
-                val audioTrackStrategy: TrackStrategy
-
-                when (quality) {
-
-                    0 -> {
-                      videoTrackStrategy = DefaultVideoStrategy.atMost(720).build()
-                    }
-
-                    1 -> {
-                        videoTrackStrategy = DefaultVideoStrategy.atMost(360).build()
-                    }
-                    2 -> {
-                        videoTrackStrategy = DefaultVideoStrategy.atMost(640).build()
-                    }
-                    3 -> {
-
-                        assert(value = frameRate != null)
-                        videoTrackStrategy = DefaultVideoStrategy.Builder()
-                                .keyFrameInterval(3f)
-                                .bitRate(1280 * 720 * 4.toLong())
-                                .frameRate(frameRate!!) // will be capped to the input frameRate
-                                .build()
-                    }
-                    4 -> {
-                        videoTrackStrategy = DefaultVideoStrategy.atMost(480, 640).build()
-                    }
-                    5 -> {
-                        videoTrackStrategy = DefaultVideoStrategy.atMost(540, 960).build()
-                    }
-                    6 -> {
-                        videoTrackStrategy = DefaultVideoStrategy.atMost(720, 1280).build()
-                    }
-                    7 -> {
-                        videoTrackStrategy = DefaultVideoStrategy.atMost(1080, 1920).build()
-                    }                    
-                }
-
-                if (targetBitrate != null) {
-                    // 프리셋 대신 평균 비트레이트를 지정한다. 짧은 변 maxShortSide,
-                    // 긴 변은 그 16:9 비율 이하(원본보다 키우지 않음).
-                    val minor = maxShortSide ?: DEFAULT_MAX_SHORT_SIDE
-                    val major = minor * WIDE_MAJOR / WIDE_MINOR
-                    videoTrackStrategy = DefaultVideoStrategy.Builder()
-                        .addResizer(AtMostResizer(minor, major))
-                        .bitRate(targetBitrate.toLong())
-                        .frameRate(frameRate!!) // will be capped to the input frameRate
-                        .keyFrameInterval(TARGET_KEY_FRAME_INTERVAL)
-                        .build()
-                }
-
-                audioTrackStrategy = if (includeAudio) {
-                    val sampleRate = DefaultAudioStrategy.SAMPLE_RATE_AS_INPUT
-                    val channels = DefaultAudioStrategy.CHANNELS_AS_INPUT
-
-                    val audioBuilder = DefaultAudioStrategy.builder()
-                        .channels(channels)
-                        .sampleRate(sampleRate)
-                    if (targetBitrate != null) audioBuilder.bitRate(TARGET_AUDIO_BITRATE)
-                    audioBuilder.build()
-                } else {
-                    RemoveTrackStrategy()
-                }
-
-                val dataSource = if (startTime != null || duration != null){
-                    val source = UriDataSource(context, Uri.parse(path))
-                    TrimDataSource(source, (1000 * 1000 * (startTime ?: 0)).toLong(), (1000 * 1000 * (duration ?: 0)).toLong())
-                }else{
-                    UriDataSource(context, Uri.parse(path))
-                }
-
-
-                transcodeFuture = Transcoder.into(destPath!!)
-                        .addDataSource(dataSource)
-                        .setAudioTrackStrategy(audioTrackStrategy)
-                        .setVideoTrackStrategy(videoTrackStrategy)
-                        .setListener(object : TranscoderListener {
-                            override fun onTranscodeProgress(progress: Double) {
-                                channel.invokeMethod("updateProgress", progress * 100.00)
-                            }
-                            override fun onTranscodeCompleted(successCode: Int) {
-                                channel.invokeMethod("updateProgress", 100.00)
-                                val json = Utility(channelName).getMediaInfoJson(context, destPath)
-                                json.put("isCancel", false)
-                                result.success(json.toString())
-                                if (deleteOrigin) {
-                                    File(path).delete()
-                                }
-                            }
-
-                            override fun onTranscodeCanceled() {
-                                // 쓰다 만 결과를 지운 뒤에 답한다(답을 받으면 다음 압축이 시작된다).
-                                File(destPath).delete()
-                                result.success(null)
-                            }
-
-                            override fun onTranscodeFailed(exception: Throwable) {
-                                File(destPath).delete()
-                                result.success(null)
-                            }
-                        }).transcode()
+                if (active != null) return result.success(null)
+                val job = Compression(context, channel, call, result)
+                active = job
+                job.start()
             }
-            else -> {
-                result.notImplemented()
+            else -> result.notImplemented()
+        }
+    }
+
+    private fun background(result: MethodChannel.Result, action: () -> Any?) {
+        io.execute {
+            try {
+                val value = action()
+                main.post { result.success(value) }
+            } catch (_: Exception) {
+                main.post { result.error(channelName, MEDIA_ERROR, null) }
             }
         }
     }
 
-    /** 편집(자르기·회전·색·덧그림)이 있으면 Media3 로 굽는다. 결과 JSON 은 기존 경로와 같다. */
-    private fun startEditTranscode(
-        context: Context, channel: MethodChannel, result: MethodChannel.Result,
-        path: String, destPath: String, edit: VideoEditSpec, startTime: Int?, duration: Int?,
-        includeAudio: Boolean, targetBitrate: Int?, maxShortSide: Int, deleteOrigin: Boolean,
+    private inner class Compression(
+        private val context: Context,
+        private val channel: MethodChannel,
+        call: MethodCall,
+        private val result: MethodChannel.Result,
     ) {
-        editResult = result
-        val transcoder = MediaEditTranscoder(
-            context, path, destPath, edit, startTime, duration, includeAudio, targetBitrate, maxShortSide,
-            object : MediaEditTranscoder.Listener {
-                override fun onProgress(percent: Double) {
-                    channel.invokeMethod("updateProgress", percent)
-                }
+        private val path = call.argument<String>(PATH)!!
+        private val quality = call.argument<Int>(QUALITY)!!
+        private val deleteOrigin = call.argument<Boolean>(DELETE_ORIGIN)!!
+        private val startTime = call.argument<Int>(START_TIME)
+        private val duration = call.argument<Int>(DURATION)
+        private val includeAudio = call.argument<Boolean>(INCLUDE_AUDIO) ?: true
+        private val frameRate = call.argument<Int>(FRAME_RATE)?.takeIf { it > 0 }
+            ?: CompressionPolicy.DEFAULT_FRAME_RATE
+        private val targetBitrate = call.argument<Int>(TARGET_BITRATE)
+        private val maxShortSide = call.argument<Int>(MAX_SHORT_SIDE) ?: CompressionPolicy.DEFAULT_MAX_SHORT_SIDE
+        private val edit = VideoEditSpec.from(call.argument<Map<*, *>>(EDIT))?.takeUnless { it.isIdentity }
+        private val state = CompressionState(targetBitrate != null, edit != null)
+        private var output: File? = null
+        private var media: MediaEditTranscoder? = null
+        private var legacyRunning = false
+        private var legacyFuture: Future<Void>? = null
 
-                override fun onCompleted() {
-                    channel.invokeMethod("updateProgress", 100.00)
-                    val json = Utility(channelName).getMediaInfoJson(context, destPath)
-                    json.put("isCancel", false)
-                    editResult?.success(json.toString())
-                    editResult = null
-                    editTranscoder = null
-                    if (deleteOrigin) File(path).delete()
+        fun start() {
+            io.execute {
+                val file = try {
+                    context.getExternalFilesDir(channelName)?.let {
+                        File(it, OUTPUT_PREFIX + UUID.randomUUID() + OUTPUT_SUFFIX)
+                    }
+                } catch (_: Exception) {
+                    null
                 }
+                main.post {
+                    if (file == null) return@post reply(null)
+                    output = file
+                    if (!state.cancelled) runAttempt(file)
+                }
+            }
+        }
 
-                override fun onFailed(error: Throwable) {
-                    Log.e(TAG, "edit transcode failed", error)
-                    File(destPath).delete()
-                    editResult?.success(null)
-                    editResult = null
-                    editTranscoder = null
+        private fun runAttempt(file: File) {
+            val attempt = state.engine
+            Log.i(TAG, ENGINE_LOG + attempt.name)
+            if (attempt == Engine.TRANSCODER) {
+                legacyRunning = true
+                io.execute {
+                    try {
+                        startLegacy(file)
+                    } catch (_: Exception) {
+                        main.post { legacyFinished(false) }
+                    }
                 }
-            },
-        )
-        editTranscoder = transcoder
-        try {
-            transcoder.start()
-        } catch (error: Exception) {
-            Log.e(TAG, "edit transcode start failed", error)
-            File(destPath).delete()
-            editResult?.success(null)
-            editResult = null
-            editTranscoder = null
+                return
+            }
+
+            val encoder = MediaEditTranscoder(
+                context, path, file.absolutePath, edit, frameRate, startTime, duration, includeAudio,
+                targetBitrate, maxShortSide, object : MediaEditTranscoder.Listener {
+                    override fun onProgress(percent: Double) = progress(attempt, percent)
+                    override fun onCompleted() = completed(attempt, file)
+                    override fun onFailed(error: Throwable) = failed(attempt)
+                },
+            )
+            media = encoder
+            io.execute {
+                try {
+                    val composition = encoder.prepare(attempt == Engine.MEDIA3_AS_SDR)
+                    main.post {
+                        if (!state.accepts(attempt)) return@post
+                        try {
+                            encoder.start(composition)
+                        } catch (_: Exception) {
+                            encoder.cancel()
+                            failed(attempt)
+                        }
+                    }
+                } catch (_: Exception) {
+                    main.post { failed(attempt) }
+                }
+            }
+        }
+
+        fun cancel() {
+            if (!state.cancel()) return
+            if (legacyRunning) {
+                legacyFuture?.cancel(true)
+                return
+            }
+            media?.cancel()
+            cleanUp()
+        }
+
+        private fun progress(attempt: Engine, percent: Double) {
+            if (state.accepts(attempt) && percent < CompressionPolicy.COMPLETE &&
+                state.report(percent, SystemClock.elapsedRealtime())) {
+                channel.invokeMethod(UPDATE_PROGRESS, percent)
+            }
+        }
+
+        private fun completed(attempt: Engine, file: File) {
+            if (!state.accepts(attempt)) return
+            io.execute {
+                val json = try {
+                    Utility(channelName).getMediaInfoJson(context, file.absolutePath).put(IS_CANCEL, false).toString()
+                } catch (_: Exception) {
+                    null
+                }
+                main.post {
+                    if (!state.accepts(attempt)) return@post
+                    if (json == null) return@post failed(attempt)
+                    if (state.report(CompressionPolicy.COMPLETE, SystemClock.elapsedRealtime())) {
+                        channel.invokeMethod(UPDATE_PROGRESS, CompressionPolicy.COMPLETE)
+                    }
+                    reply(json)
+                }
+            }
+        }
+
+        private fun failed(attempt: Engine) {
+            if (!state.accepts(attempt)) return
+            val retry = state.retry(attempt, media?.hdr == true)
+            media = null
+            cleanUp(retry)
+        }
+
+        private fun cleanUp(retry: Boolean = false) {
+            val file = output
+            io.execute {
+                val removed = try {
+                    file == null || file.delete() || !file.exists()
+                } catch (_: SecurityException) {
+                    false
+                }
+                main.post {
+                    if (retry && !state.cancelled && removed && file != null) runAttempt(file)
+                    else reply(null)
+                }
+            }
+        }
+
+        private fun reply(json: String?) {
+            state.replyOnce {
+                if (active === this) active = null
+                if (json != null && deleteOrigin) io.execute { File(path).delete() }
+                result.success(json)
+            }
+        }
+
+        private fun legacyFinished(success: Boolean) {
+            if (!legacyRunning) return
+            legacyRunning = false
+            legacyFuture = null
+            if (success && !state.cancelled) completed(Engine.TRANSCODER, checkNotNull(output))
+            else cleanUp()
+        }
+
+        private fun startLegacy(file: File) {
+            val videoTrackStrategy = if (targetBitrate != null) {
+                DefaultVideoStrategy.Builder()
+                    .addResizer(AtMostResizer(maxShortSide, CompressionPolicy.maxLongSide(maxShortSide)))
+                    .bitRate(targetBitrate.toLong())
+                    .frameRate(frameRate)
+                    .keyFrameInterval(CompressionPolicy.KEY_FRAME_INTERVAL)
+                    .build()
+            } else when (quality) {
+                DEFAULT -> DefaultVideoStrategy.atMost(HD_HEIGHT).build()
+                LOW -> DefaultVideoStrategy.atMost(LOW_SIDE).build()
+                MEDIUM -> DefaultVideoStrategy.atMost(VGA_WIDTH).build()
+                HIGHEST -> DefaultVideoStrategy.Builder()
+                    .keyFrameInterval(PRESET_KEY_FRAME_INTERVAL)
+                    .bitRate(PRESET_BITRATE)
+                    .frameRate(frameRate)
+                    .build()
+                VGA -> DefaultVideoStrategy.atMost(VGA_HEIGHT, VGA_WIDTH).build()
+                QHD -> DefaultVideoStrategy.atMost(QHD_HEIGHT, QHD_WIDTH).build()
+                HD -> DefaultVideoStrategy.atMost(HD_HEIGHT, HD_WIDTH).build()
+                FULL_HD -> DefaultVideoStrategy.atMost(FULL_HD_HEIGHT, FULL_HD_WIDTH).build()
+                else -> DefaultVideoStrategy.atMost(FALLBACK_SIDE).build()
+            }
+
+            val audioTrackStrategy: TrackStrategy = if (includeAudio) {
+                val sampleRate = DefaultAudioStrategy.SAMPLE_RATE_AS_INPUT
+                val channels = DefaultAudioStrategy.CHANNELS_AS_INPUT
+
+                val audioBuilder = DefaultAudioStrategy.builder()
+                    .channels(channels)
+                    .sampleRate(sampleRate)
+                if (targetBitrate != null) audioBuilder.bitRate(CompressionPolicy.AUDIO_BITRATE.toLong())
+                audioBuilder.build()
+            } else {
+                RemoveTrackStrategy()
+            }
+            val source = UriDataSource(context, Uri.parse(path))
+            val trimmed = if (startTime != null || duration != null) {
+                TrimDataSource(source, CompressionPolicy.US_PER_SECOND * (startTime ?: 0),
+                    CompressionPolicy.US_PER_SECOND * (duration ?: 0))
+            } else source
+
+            lateinit var future: Future<Void>
+            val dataSource = object : DataSourceWrapper(trimmed) {
+                override fun initialize() {
+                    io.execute {
+                        main.post {
+                            if (!legacyRunning) return@post
+                            legacyFuture = future
+                            if (state.cancelled) future.cancel(true)
+                        }
+                    }
+                    super.initialize()
+                }
+            }
+            future = Transcoder.into(file.absolutePath)
+                .addDataSource(dataSource)
+                .setAudioTrackStrategy(audioTrackStrategy)
+                .setVideoTrackStrategy(videoTrackStrategy)
+                .setListenerHandler(main)
+                .setListener(object : TranscoderListener {
+                    override fun onTranscodeProgress(progress: Double) =
+                        progress(Engine.TRANSCODER, progress * CompressionPolicy.COMPLETE)
+                    override fun onTranscodeCompleted(successCode: Int) = legacyFinished(true)
+                    override fun onTranscodeCanceled() = legacyFinished(false)
+                    override fun onTranscodeFailed(exception: Throwable) = legacyFinished(false)
+                }).transcode()
         }
     }
 
@@ -262,6 +322,7 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        active?.cancel()
         _channel?.setMethodCallHandler(null)
         _context = null
         _channel = null
@@ -276,11 +337,45 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
 
     companion object {
         private const val TAG = "video_compress"
-        private const val DEFAULT_MAX_SHORT_SIDE = 720
-        private const val WIDE_MAJOR = 16
-        private const val WIDE_MINOR = 9
-        private const val TARGET_KEY_FRAME_INTERVAL = 2f
-        private const val TARGET_AUDIO_BITRATE = 128_000L
+        private const val DEFAULT = 0
+        private const val LOW = 1
+        private const val MEDIUM = 2
+        private const val HIGHEST = 3
+        private const val VGA = 4
+        private const val QHD = 5
+        private const val HD = 6
+        private const val FULL_HD = 7
+        private const val FALLBACK_SIDE = 340
+        private const val LOW_SIDE = 360
+        private const val VGA_HEIGHT = 480
+        private const val VGA_WIDTH = 640
+        private const val QHD_HEIGHT = 540
+        private const val QHD_WIDTH = 960
+        private const val HD_HEIGHT = 720
+        private const val HD_WIDTH = 1280
+        private const val FULL_HD_HEIGHT = 1080
+        private const val FULL_HD_WIDTH = 1920
+        private const val PRESET_KEY_FRAME_INTERVAL = 3f
+        private const val PRESET_BITRATE = 3_686_400L
+        private const val PATH = "path"
+        private const val QUALITY = "quality"
+        private const val POSITION = "position"
+        private const val BYTE_THUMBNAIL = "getByteThumbnail"
+        private const val DELETE_ORIGIN = "deleteOrigin"
+        private const val START_TIME = "startTime"
+        private const val DURATION = "duration"
+        private const val INCLUDE_AUDIO = "includeAudio"
+        private const val FRAME_RATE = "frameRate"
+        private const val TARGET_BITRATE = "targetBitrate"
+        private const val MAX_SHORT_SIDE = "maxShortSide"
+        private const val EDIT = "edit"
+        private const val FILE_THUMBNAIL = "getFileThumbnail"
+        private const val MEDIA_ERROR = "Media operation failed"
+        private const val OUTPUT_PREFIX = "VID_"
+        private const val OUTPUT_SUFFIX = ".mp4"
+        private const val ENGINE_LOG = "engine="
+        private const val UPDATE_PROGRESS = "updateProgress"
+        private const val IS_CANCEL = "isCancel"
+        private val io = Executors.newSingleThreadExecutor()
     }
-
 }

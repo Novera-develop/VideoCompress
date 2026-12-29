@@ -6,22 +6,33 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.RectF
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.media.metrics.LogSessionId
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.media3.common.Effect
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.OverlaySettings
 import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.Crop
+import androidx.media3.common.GlObjectsProvider
+import androidx.media3.common.GlTextureInfo
+import androidx.media3.effect.GlEffect
+import androidx.media3.effect.PassthroughShaderProgram
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
 import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.effect.SingleColorLut
 import androidx.media3.effect.StaticOverlaySettings
 import androidx.media3.effect.TextureOverlay
+import androidx.media3.transformer.AudioEncoderSettings
+import androidx.media3.transformer.Codec
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
@@ -216,15 +227,12 @@ class VideoEditSpec(
     }
 }
 
-/**
- * 편집이 있을 때만 쓰는 Media3 Transformer 경로. 편집 없는 압축은 기존 transcoder 그대로.
- * 메인(Looper) 스레드에서 만들고 시작·취소한다.
- */
-class MediaEditTranscoder(
+internal class MediaEditTranscoder(
     private val context: Context,
     private val inputPath: String,
     private val outputPath: String,
-    private val spec: VideoEditSpec,
+    private val spec: VideoEditSpec?,
+    private val frameRate: Int,
     /** 시작(초). */
     private val startSeconds: Int?,
     /** 끝에서 잘라 낼 길이(초) — 기존 Android transcoder(TrimDataSource) 와 같은 뜻. */
@@ -245,24 +253,17 @@ class MediaEditTranscoder(
     private var transformer: Transformer? = null
     private var finished = false
 
-    fun start() = start(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
+    var hdr = false
+        private set
 
-    /**
-     * HDR 원본은 SDR 로 바꿔 내보낸다(색 표·덧그림이 SDR 만 지원, iOS 프리셋 경로와 같은 결과).
-     * OpenGL 톤 매핑이 안 되는 기기(에뮬레이터 등)는 한 번만 HDR 을 SDR 로 읽는 방식으로 다시 한다
-     * (색이 덜 정확하지만 편집은 들어감).
-     */
-    private fun start(hdrMode: Int) {
+    fun prepare(asSdr: Boolean): Composition {
         val source = probe()
-        val editedSize = editedSize(source)
-        val outputSize = outputSize(editedSize)
-        val effects = buildEffects(editedSize, outputSize)
-
+        val size = editedSize(source)
+        val output = CompressionPolicy.outputSize(size.first, size.second, maxShortSide)
+        val effects = buildEffects(source.frameRate, output)
         val clipping = MediaItem.ClippingConfiguration.Builder()
-        startSeconds?.let { clipping.setStartPositionMs(it * MS_PER_SECOND) }
-        trimEndSeconds?.let {
-            if (it > 0 && source.durationMs > 0) clipping.setEndPositionMs(max(0L, source.durationMs - it * MS_PER_SECOND))
-        }
+        startSeconds?.let { clipping.setStartPositionMs(it * CompressionPolicy.MS_PER_SECOND) }
+        CompressionPolicy.endPositionMs(source.durationMs, trimEndSeconds)?.let { clipping.setEndPositionMs(it) }
         val mediaItem = MediaItem.Builder()
             .setUri(Uri.fromFile(java.io.File(inputPath)))
             .setClippingConfiguration(clipping.build())
@@ -271,31 +272,31 @@ class MediaEditTranscoder(
             .setRemoveAudio(!includeAudio)
             .setEffects(Effects(listOf(), effects))
             .build()
-        val composition = Composition.Builder(EditedMediaItemSequence.Builder(edited).build())
-            .setHdrMode(hdrMode)
+        val mode = if (asSdr) Composition.HDR_MODE_EXPERIMENTAL_FORCE_INTERPRET_HDR_AS_SDR
+            else Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL
+        return Composition.Builder(EditedMediaItemSequence.Builder(edited).build())
+            .setHdrMode(mode)
             .build()
+    }
 
-        val encoderFactory = DefaultEncoderFactory.Builder(context.applicationContext).apply {
-            bitrate?.let {
-                setRequestedVideoEncoderSettings(VideoEncoderSettings.Builder().setBitrate(it).build())
-            }
-        }.build()
+    fun start(composition: Composition) {
+        val video = VideoEncoderSettings.Builder().setiFrameIntervalSeconds(CompressionPolicy.KEY_FRAME_INTERVAL)
+        bitrate?.let { video.setBitrate(it) }
+        val encoderFactory = DefaultEncoderFactory.Builder(context.applicationContext)
+            .setRequestedVideoEncoderSettings(video.build())
+            .setRequestedAudioEncoderSettings(AudioEncoderSettings.Builder()
+                .setBitrate(CompressionPolicy.AUDIO_BITRATE).build())
+            .build()
         val transformer = Transformer.Builder(context.applicationContext)
             .setVideoMimeType(MimeTypes.VIDEO_H264)
             .setAudioMimeType(MimeTypes.AUDIO_AAC)
-            .setEncoderFactory(encoderFactory)
+            .setEncoderFactory(FrameRateEncoderFactory(encoderFactory, frameRate))
             .addListener(object : Transformer.Listener {
                 override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                     finish { listener.onCompleted() }
                 }
 
                 override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
-                    if (hdrMode == Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL && !finished) {
-                        handler.removeCallbacksAndMessages(null)
-                        java.io.File(outputPath).delete()
-                        start(Composition.HDR_MODE_EXPERIMENTAL_FORCE_INTERPRET_HDR_AS_SDR)
-                        return
-                    }
                     finish { listener.onFailed(exportException) }
                 }
             })
@@ -309,8 +310,11 @@ class MediaEditTranscoder(
     fun cancel() {
         finished = true
         handler.removeCallbacksAndMessages(null)
-        transformer?.cancel()
-        java.io.File(outputPath).delete()
+        try {
+            transformer?.cancel()
+        } catch (_: RuntimeException) {
+            return
+        }
     }
 
     private fun finish(notify: () -> Unit) {
@@ -328,14 +332,14 @@ class MediaEditTranscoder(
                 if (transformer?.getProgress(holder) == Transformer.PROGRESS_STATE_AVAILABLE) {
                     listener.onProgress(holder.progress.toDouble())
                 }
-                handler.postDelayed(this, PROGRESS_INTERVAL_MS)
+                handler.postDelayed(this, CompressionPolicy.PROGRESS_INTERVAL_MS)
             }
-        }, PROGRESS_INTERVAL_MS)
+        }, CompressionPolicy.PROGRESS_INTERVAL_MS)
     }
 
     // MARK: - 크기
 
-    private class Source(val width: Int, val height: Int, val durationMs: Long)
+    private class Source(val width: Int, val height: Int, val durationMs: Long, val frameRate: Float)
 
     /** 보이는 방향의 원본 크기(회전 정보 적용)와 길이. */
     private fun probe(): Source {
@@ -347,14 +351,46 @@ class MediaEditTranscoder(
             val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
             val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
             val swap = rotation % HALF_TURN != 0
-            return Source(if (swap) h else w, if (swap) w else h, duration)
+            require(w > 0 && h > 0)
+            val format = videoFormat()
+            val transfer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_COLOR_TRANSFER)?.toIntOrNull()
+            } else null
+            val color = transfer ?: format?.takeIf { it.containsKey(MediaFormat.KEY_COLOR_TRANSFER) }
+                ?.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+            hdr = color == MediaFormat.COLOR_TRANSFER_ST2084 || color == MediaFormat.COLOR_TRANSFER_HLG
+            val fps = format?.takeIf { it.containsKey(MediaFormat.KEY_FRAME_RATE) }?.let {
+                try {
+                    it.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat()
+                } catch (_: ClassCastException) {
+                    it.getFloat(MediaFormat.KEY_FRAME_RATE)
+                }
+            } ?: Format.NO_VALUE.toFloat()
+            return Source(if (swap) h else w, if (swap) w else h, duration, fps)
         } finally {
             retriever.release()
         }
     }
 
+    private fun videoFormat(): MediaFormat? {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(inputPath)
+            for (index in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(index)
+                if (MimeTypes.isVideo(format.getString(MediaFormat.KEY_MIME))) return format
+            }
+        } catch (_: Exception) {
+            return null
+        } finally {
+            extractor.release()
+        }
+        return null
+    }
+
     /** 뒤집기·회전(덮는 상자)·자르기 뒤 크기. */
     private fun editedSize(source: Source): Pair<Float, Float> {
+        if (spec == null) return source.width.toFloat() to source.height.toFloat()
         val radians = Math.toRadians(spec.rotationDegrees.toDouble())
         val c = abs(cos(radians)).toFloat()
         val s = abs(sin(radians)).toFloat()
@@ -364,26 +400,13 @@ class MediaEditTranscoder(
         return Pair(w * crop.width(), h * crop.height())
     }
 
-    /** 기존 규칙과 같게 짧은 변 maxShortSide·긴 변 16:9 이하, 짝수. */
-    private fun outputSize(edited: Pair<Float, Float>): Pair<Int, Int> {
-        val (w, h) = edited
-        val shortSide = min(w, h)
-        val longSide = max(w, h)
-        if (shortSide <= 0f) return Pair(even(w), even(h))
-        val maxLongSide = maxShortSide * WIDE_MAJOR / WIDE_MINOR
-        val scale = min(1f, min(maxShortSide / shortSide, maxLongSide / longSide))
-        return Pair(even(w * scale), even(h * scale))
-    }
-
-    private fun even(value: Float): Int {
-        val rounded = value.roundToInt()
-        return max(rounded - rounded % EVEN, EVEN)
-    }
-
-    // MARK: - 효과
-
-    private fun buildEffects(edited: Pair<Float, Float>, output: Pair<Int, Int>): List<Effect> {
+    private fun buildEffects(inputRate: Float, output: Pair<Int, Int>): List<Effect> {
         val effects = mutableListOf<Effect>()
+        if (inputRate <= 0 || inputRate > frameRate) {
+            effects += GlEffect { _, _ -> FrameRateFilter(frameRate) }
+        }
+        val presentation = Presentation.createForWidthAndHeight(output.first, output.second, Presentation.LAYOUT_SCALE_TO_FIT)
+        if (spec == null) return effects + presentation
         if (spec.flipHorizontal) {
             effects += ScaleAndRotateTransformation.Builder().setScale(-1f, 1f).build()
         }
@@ -404,7 +427,7 @@ class MediaEditTranscoder(
             )
         }
         spec.colorMatrix?.let { effects += SingleColorLut.createFromCube(lutCube(it)) }
-        effects += Presentation.createForWidthAndHeight(output.first, output.second, Presentation.LAYOUT_SCALE_TO_FIT)
+        effects += presentation
         val overlays = mutableListOf<TextureOverlay>()
         spec.overlayPath?.let { path ->
             BitmapFactory.decodeFile(path)?.let { bitmap ->
@@ -440,13 +463,44 @@ class MediaEditTranscoder(
     }
 
     companion object {
-        private const val MS_PER_SECOND = 1000L
-        private const val PROGRESS_INTERVAL_MS = 100L
         private const val HALF_TURN = 180
-        private const val WIDE_MAJOR = 16
-        private const val WIDE_MINOR = 9
-        private const val EVEN = 2
         private const val LUT_SIZE = 33
         private const val COLOR_MAX = 255f
+    }
+}
+
+private class FrameRateEncoderFactory(
+    private val delegate: DefaultEncoderFactory,
+    private val limit: Int,
+) : Codec.EncoderFactory by delegate {
+    override fun videoNeedsEncoding() = delegate.videoNeedsEncoding()
+    override fun audioNeedsEncoding() = delegate.audioNeedsEncoding()
+
+    override fun createForVideoEncoding(format: Format, logSessionId: LogSessionId?): Codec {
+        val rate = CompressionPolicy.frameRate(format.frameRate, limit)
+        return delegate.createForVideoEncoding(format.buildUpon().setFrameRate(rate).build(), logSessionId)
+    }
+}
+
+private class FrameRateFilter(private val limit: Int) : PassthroughShaderProgram() {
+    private var selector = FrameSelector(limit)
+
+    override fun queueInputFrame(objects: GlObjectsProvider, texture: GlTextureInfo, timeUs: Long) {
+        if (selector.keep(timeUs)) {
+            super.queueInputFrame(objects, texture, timeUs)
+        } else {
+            inputListener.onInputFrameProcessed(texture)
+            inputListener.onReadyToAcceptInputFrame()
+        }
+    }
+
+    override fun flush() {
+        selector = FrameSelector(limit)
+        super.flush()
+    }
+
+    override fun signalEndOfCurrentInputStream() {
+        selector = FrameSelector(limit)
+        super.signalEndOfCurrentInputStream()
     }
 }

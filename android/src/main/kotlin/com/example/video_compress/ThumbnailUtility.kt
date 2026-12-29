@@ -2,49 +2,32 @@ package com.example.video_compress
 
 import android.content.Context
 import android.graphics.Bitmap
-import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.IOException
 
-class ThumbnailUtility(channelName: String) {
+class ThumbnailUtility(private val channelName: String) {
     private val utility = Utility(channelName)
 
-    fun getByteThumbnail(path: String, quality: Int, position: Long, result: MethodChannel.Result) {
-        val bmp = utility.getBitmap(path, position, result)
-
-        val stream = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, quality, stream)
-        val byteArray = stream.toByteArray()
-        bmp.recycle()
-        result.success(byteArray.toList().toByteArray())
+    fun getByteThumbnail(path: String, quality: Int, position: Long): ByteArray {
+        val bmp = utility.getBitmap(path, position)
+        try {
+            val stream = ByteArrayOutputStream()
+            check(bmp.compress(Bitmap.CompressFormat.JPEG, quality, stream))
+            return stream.toByteArray()
+        } finally {
+            bmp.recycle()
+        }
     }
 
-    fun getFileThumbnail(context: Context, path: String, quality: Int, position: Long,
-                             result: MethodChannel.Result) {
-        val bmp = utility.getBitmap(path, position, result)
+    fun getFileThumbnail(context: Context, path: String, quality: Int, position: Long): String {
+        val bytes = getByteThumbnail(path, quality, position)
+        val dir = checkNotNull(context.getExternalFilesDir(channelName))
+        val file = File(dir, File(path).nameWithoutExtension + JPEG_SUFFIX)
+        file.writeBytes(bytes)
+        return file.absolutePath
+    }
 
-        val dir = context.getExternalFilesDir("video_compress")
-
-        if (dir != null && !dir.exists()) dir.mkdirs()
-
-        val file = File(dir, path.substring(path.lastIndexOf('/'),
-                path.lastIndexOf('.')) + ".jpg")
-        utility.deleteFile(file)
-
-        val stream = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, quality, stream)
-        val byteArray = stream.toByteArray()
-
-        try {
-            file.createNewFile()
-            file.writeBytes(byteArray)
-        } catch (e: IOException) {
-            e.printStackTrace()
-        }
-
-        bmp.recycle()
-
-        result.success(file.absolutePath)
+    companion object {
+        private const val JPEG_SUFFIX = ".jpg"
     }
 }

@@ -106,7 +106,6 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
         private val frameRate = call.argument<Int>(FRAME_RATE)?.takeIf { it > 0 }
             ?: CompressionPolicy.DEFAULT_FRAME_RATE
         private val targetBitrate = call.argument<Int>(TARGET_BITRATE)
-        private val legacyRate = call.argument<Boolean>(LEGACY_RATE) == true
         private val maxShortSide = call.argument<Int>(MAX_SHORT_SIDE) ?: CompressionPolicy.DEFAULT_MAX_SHORT_SIDE
         private val edit = VideoEditSpec.from(call.argument<Map<*, *>>(EDIT))?.takeUnless { it.isIdentity }
         private val state = CompressionState(targetBitrate != null, edit != null)
@@ -149,7 +148,7 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
 
             val encoder = MediaEditTranscoder(
                 context, path, file.absolutePath, edit, frameRate, startTime, duration, includeAudio,
-                targetBitrate, maxShortSide, legacyRate, object : MediaEditTranscoder.Listener {
+                targetBitrate, maxShortSide, object : MediaEditTranscoder.Listener {
                     override fun onProgress(percent: Double) = progress(attempt, percent)
                     override fun onCompleted() = completed(attempt, file)
                     override fun onFailed(error: Throwable) = failed(attempt)
@@ -368,7 +367,6 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
         private const val INCLUDE_AUDIO = "includeAudio"
         private const val FRAME_RATE = "frameRate"
         private const val TARGET_BITRATE = "targetBitrate"
-        private const val LEGACY_RATE = "legacyRate"
         private const val MAX_SHORT_SIDE = "maxShortSide"
         private const val EDIT = "edit"
         private const val FILE_THUMBNAIL = "getFileThumbnail"

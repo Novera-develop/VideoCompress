@@ -247,7 +247,6 @@ internal class MediaEditTranscoder(
     private val includeAudio: Boolean,
     private val bitrate: Int?,
     private val maxShortSide: Int,
-    private val legacyRate: Boolean,
     private val listener: Listener,
 ) {
     interface Listener {
@@ -268,7 +267,7 @@ internal class MediaEditTranscoder(
         val source = probe()
         val size = editedSize(source)
         val output = CompressionPolicy.outputSize(size.first, size.second, maxShortSide)
-        val effects = buildEffects(source.frameRate, output)
+        val effects = buildEffects(source, output)
         val clipping = MediaItem.ClippingConfiguration.Builder()
         startSeconds?.let { clipping.setStartPositionMs(it * CompressionPolicy.MS_PER_SECOND) }
         CompressionPolicy.endPositionMs(source.durationMs, trimEndSeconds)?.let { clipping.setEndPositionMs(it) }
@@ -300,7 +299,7 @@ internal class MediaEditTranscoder(
             .setVideoMimeType(MimeTypes.VIDEO_H264)
             .setAudioMimeType(MimeTypes.AUDIO_AAC)
             .setEncoderFactory(FrameRateEncoderFactory(
-                encoderFactory, frameRate, context.applicationContext, bitrate.takeUnless { legacyRate }, cbr,
+                encoderFactory, frameRate, context.applicationContext, bitrate, cbr,
             ))
             .addListener(object : Transformer.Listener {
                 override fun onCompleted(composition: Composition, exportResult: ExportResult) {
@@ -414,11 +413,12 @@ internal class MediaEditTranscoder(
         return Pair(w * crop.width(), h * crop.height())
     }
 
-    private fun buildEffects(inputRate: Float, output: Pair<Int, Int>): List<Effect> {
+    private fun buildEffects(source: Source, output: Pair<Int, Int>): List<Effect> {
         val effects = mutableListOf<Effect>()
-        if (inputRate <= 0 || inputRate > frameRate) {
+        if (source.frameRate <= 0 || source.frameRate > frameRate) {
             effects += GlEffect { _, _ -> FrameRateFilter(frameRate) }
         }
+        if (spec == null && source.width == output.first && source.height == output.second) return effects
         val presentation = Presentation.createForWidthAndHeight(output.first, output.second, Presentation.LAYOUT_SCALE_TO_FIT)
         if (spec == null) return effects + presentation
         if (spec.flipHorizontal) {
